@@ -57,6 +57,14 @@ class TestModelsAndTopology(unittest.TestCase):
         topo = Topology.import_topo(ospf)
         self.assertGreaterEqual(len(topo.nodes), 2)
         self.assertGreaterEqual(len(topo.links), 1)
+        if "Lab 4-4" in ospf.name:
+            r1 = topo.resolve_node("R1")
+            self.assertEqual((r1.x, r1.y), (225.0, 518.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "roundtrip.topo"
+            topo.export_topo(out)
+            reimp = Topology.import_topo(out)
+            self.assertEqual((reimp.nodes[0].x, reimp.nodes[0].y), (topo.nodes[0].x, topo.nodes[0].y))
 
     def test_com2_static_config_packet_layout(self) -> None:
         pkt = _build_static_config_packet(

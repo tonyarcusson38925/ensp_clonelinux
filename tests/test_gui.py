@@ -8,6 +8,7 @@ gi.require_version("Vte", "3.91")
 from gi.repository import Gtk, Vte  # noqa: E402
 
 from ensp_linux.gui import ConsoleWindow, EnspApp, EnspWindow
+from ensp_linux.topology import TextNote
 
 
 class TestGui(unittest.TestCase):
@@ -48,6 +49,17 @@ class TestGui(unittest.TestCase):
 
             win._delete_link(hit.id)
             self.assertEqual(len(win.topo.links), 0)
+
+            win._set_tool_mode("note")
+            self.assertEqual(win.tool_mode, "note")
+            win._set_tool_mode("select")
+            win.topo.notes.append(TextNote(x=120.0, y=140.0, text="10.0.12.0/24"))
+            note_idx = win._hit_note(135.0, 148.0)
+            self.assertEqual(note_idx, 0)
+            win.topo.notes[0].text = "10.0.99.0/24"
+            win._delete_note(0)
+            self.assertEqual(len(win.topo.notes), 0)
+
             win._toggle_lang()
             win._toggle_lang()
         finally:

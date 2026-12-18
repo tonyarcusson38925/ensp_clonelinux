@@ -215,8 +215,11 @@ class Topology:
                 model_name = "AR1220"
                 m_def = DEVICE_MODELS[model_name]
 
-            cx = float(dev.attrib.get("cx", dev.attrib.get("edit_left", "160")))
-            cy = float(dev.attrib.get("cy", dev.attrib.get("edit_top", "160")))
+            # eNSP .topo cx/cy is the top-left of a 54x54 icon box; our canvas uses icon center.
+            raw_x = dev.attrib.get("cx", dev.attrib.get("edit_left"))
+            raw_y = dev.attrib.get("cy", dev.attrib.get("edit_top"))
+            cx = float(raw_x) + 27.0 if raw_x is not None else 160.0
+            cy = float(raw_y) + 27.0 if raw_y is not None else 160.0
             mac = dev.attrib.get("system_mac", "").replace("-", ":").lower()
             if not mac:
                 mac = _default_mac(len(topo.nodes) + 1)
@@ -335,10 +338,10 @@ class Topology:
                 system_mac=mac_ensp,
                 com_port=str(2000 + idx),
                 bootmode="0",
-                cx=f"{n.x:.6f}",
-                cy=f"{n.y:.6f}",
+                cx=f"{max(0.0, n.x - 27.0):.6f}",
+                cy=f"{max(0.0, n.y - 27.0):.6f}",
                 edit_left=str(int(n.x)),
-                edit_top=str(int(n.y)),
+                edit_top=str(int(n.y + 27.0)),
             )
             slot_el = ET.SubElement(dev_el, "slot", number="slot17", isMainBoard="1")
             ge_cnt = sum(1 for i in m.interfaces if i.name.startswith("GE"))

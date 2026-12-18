@@ -17,8 +17,8 @@ from .app_icon import APP_ID
 from .assets import assets_ready, init_assets
 from .config import BASE_DIR, EXAMPLES_DIR, ICONS_DIR, PROJECTS_DIR
 from .i18n import get_lang, set_lang, tr
-from .models import DEVICE_MODELS
-from .topology import LinkConfig, NodeConfig, Topology
+from .models import DEVICE_MODELS, resolve_interface
+from .topology import LinkConfig, NodeConfig, TextNote, Topology
 from .vm import LabManager
 
 
@@ -42,8 +42,8 @@ button.device-tile {
 }
 togglebutton.tool-tile {
     border-radius: 8px;
-    padding: 5px 4px;
-    min-width: 84px;
+    padding: 5px 2px;
+    min-width: 60px;
     min-height: 46px;
 }
 .menu-header {
@@ -193,7 +193,8 @@ class EnspWindow(Gtk.ApplicationWindow):
 
         self.selected_node_id: str | None = None
         self.selected_link_id: str | None = None
-        self.cable_active: bool = False
+        self.selected_note_idx: int | None = None
+        self.tool_mode: str = "select"  # select | cable | note
         self._wire_src: tuple[str, str] | None = None  # (node_id, if_name)
         self._hover_wx: float = 0.0
         self._hover_wy: float = 0.0
@@ -202,8 +203,10 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.pan_x: float = 0.0
         self.pan_y: float = 0.0
         self._drag_node_id: str | None = None
+        self._drag_note_idx: int | None = None
         self._drag_start_x: float = 0.0
         self._drag_start_y: float = 0.0
+        self._note_rects: list[tuple[float, float, float, float]] = []
         self._console_windows: dict[str, ConsoleWindow] = {}
         self._capturing_links: set[str] = set()
         self._tool_updating = False
@@ -292,16 +295,20 @@ class EnspWindow(Gtk.ApplicationWindow):
         self._lbl_conn.add_css_class("heading")
         sidebar_box.append(self._lbl_conn)
 
-        tools_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
+        tools_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, homogeneous=True)
         self.btn_tool_select = self._make_tool_tile("input-mouse-symbolic", self._tr("tool_pointer"))
         self.btn_tool_select.set_active(True)
-        self.btn_tool_select.connect("toggled", lambda b: self._on_tool_select(b))
+        self.btn_tool_select.connect("toggled", lambda b: self._on_tool_toggled("select", b))
 
         self.btn_tool_cable = self._make_tool_tile("network-wired-symbolic", self._tr("tool_copper"))
-        self.btn_tool_cable.connect("toggled", lambda b: self._on_tool_cable(b))
+        self.btn_tool_cable.connect("toggled", lambda b: self._on_tool_toggled("cable", b))
+
+        self.btn_tool_note = self._make_tool_tile("document-edit-symbolic", self._tr("tool_note"))
+        self.btn_tool_note.connect("toggled", lambda b: self._on_tool_toggled("note", b))
 
         tools_row.append(self.btn_tool_select)
         tools_row.append(self.btn_tool_cable)
+        tools_row.append(self.btn_tool_note)
         sidebar_box.append(tools_row)
         sidebar_box.append(Gtk.Separator())
 
@@ -468,41 +475,29 @@ class EnspWindow(Gtk.ApplicationWindow):
         scroll.connect("scroll", self._on_canvas_scroll)
         self.canvas.add_controller(scroll)
 
-    def _on_tool_select(self, btn: Gtk.ToggleButton) -> None:
+    @property
+    def cable_active(self) -> bool:
+        return self.tool_mode == "cable"
+
+    def _on_tool_toggled(self, mode: str, btn: Gtk.ToggleButton) -> None:
         if self._tool_updating:
             return
-        self._tool_updating = True
-        try:
-            if btn.get_active():
-                self.btn_tool_cable.set_active(False)
-                self._set_cable_mode(False)
-            elif not self.btn_tool_cable.get_active():
-                btn.set_active(True)
-        finally:
-            self._tool_updating = False
+        if btn.get_active():
+            self._set_tool_mode(mode)
+        elif self.tool_mode == mode:
+            self._set_tool_mode("select")
 
-    def _on_tool_cable(self, btn: Gtk.ToggleButton) -> None:
-        if self._tool_updating:
-            return
+    def _set_tool_mode(self, mode: str) -> None:
+        self.tool_mode = mode
+        if mode != "cable":
+            self._wire_src = None
+        cursor = "crosshair" if mode == "cable" else ("text" if mode == "note" else "default")
+        self.canvas.set_cursor_from_name(cursor)
         self._tool_updating = True
         try:
-            if btn.get_active():
-                self.btn_tool_select.set_active(False)
-                self._set_cable_mode(True)
-            else:
-                self.btn_tool_select.set_active(True)
-                self._set_cable_mode(False)
-        finally:
-            self._tool_updating = False
-
-    def _set_cable_mode(self, active: bool) -> None:
-        self.cable_active = active
-        self._wire_src = None
-        self.canvas.set_cursor_from_name("crosshair" if active else "default")
-        self._tool_updating = True
-        try:
-            self.btn_tool_cable.set_active(active)
-            self.btn_tool_select.set_active(not active)
+            self.btn_tool_select.set_active(mode == "select")
+            self.btn_tool_cable.set_active(mode == "cable")
+            self.btn_tool_note.set_active(mode == "note")
         finally:
             self._tool_updating = False
         self._refresh_all()
@@ -513,11 +508,11 @@ class EnspWindow(Gtk.ApplicationWindow):
                 self._wire_src = None
                 self._refresh_all()
                 return True
-            if self.cable_active:
-                self._set_cable_mode(False)
+            if self.tool_mode != "select":
+                self._set_tool_mode("select")
                 return True
         elif keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
-            if self.selected_node_id or self.selected_link_id:
+            if self.selected_node_id or self.selected_link_id or self.selected_note_idx is not None:
                 self._on_delete_selected()
                 return True
         return False
@@ -529,6 +524,19 @@ class EnspWindow(Gtk.ApplicationWindow):
         for n in reversed(self.topo.nodes):
             if abs(wx - n.x) <= 32 and abs(wy - n.y) <= 32:
                 return n
+        return None
+
+    def _hit_note(self, wx: float, wy: float) -> int | None:
+        for idx in range(len(self.topo.notes) - 1, -1, -1):
+            if idx < len(self._note_rects):
+                rx, ry, rw, rh = self._note_rects[idx]
+            else:
+                note = self.topo.notes[idx]
+                lines = note.text.splitlines() or [""]
+                max_len = max(len(l) for l in lines)
+                rx, ry, rw, rh = note.x - 4, note.y - 2, max(36.0, max_len * 7.5 + 8), len(lines) * 15.0 + 6
+            if rx <= wx <= rx + rw and ry <= wy <= ry + rh:
+                return idx
         return None
 
     def _hit_link(self, wx: float, wy: float) -> LinkConfig | None:
@@ -562,13 +570,20 @@ class EnspWindow(Gtk.ApplicationWindow):
         hit_node = self._hit_node(wx, wy)
         btn = gesture.get_current_button()
 
+        if self.tool_mode == "note":
+            if btn == 3:
+                self._set_tool_mode("select")
+            elif btn == 1:
+                self._prompt_note_dialog(wx, wy)
+            return
+
         if self.cable_active:
             if btn == 3:
                 if self._wire_src is not None:
                     self._wire_src = None
                     self._refresh_all()
                 else:
-                    self._set_cable_mode(False)
+                    self._set_tool_mode("select")
                 return
             if btn == 1:
                 if hit_node is None:
@@ -594,34 +609,57 @@ class EnspWindow(Gtk.ApplicationWindow):
             if hit_node is not None:
                 self.selected_node_id = hit_node.id
                 self.selected_link_id = None
+                self.selected_note_idx = None
                 self.canvas.queue_draw()
                 self._show_node_context_menu(hit_node, x, y)
+                return
+            hit_note = self._hit_note(wx, wy)
+            if hit_note is not None:
+                self.selected_note_idx = hit_note
+                self.selected_node_id = None
+                self.selected_link_id = None
+                self.canvas.queue_draw()
+                self._show_note_context_menu(hit_note, x, y)
                 return
             hit_link = self._hit_link(wx, wy)
             if hit_link is not None:
                 self.selected_link_id = hit_link.id
                 self.selected_node_id = None
+                self.selected_note_idx = None
                 self.canvas.queue_draw()
                 self._show_link_context_menu(hit_link, x, y)
                 return
             self.selected_node_id = None
             self.selected_link_id = None
+            self.selected_note_idx = None
             self.canvas.queue_draw()
+            self._show_canvas_context_menu(wx, wy, x, y)
             return
 
         if hit_node is not None:
             self.selected_node_id = hit_node.id
             self.selected_link_id = None
+            self.selected_note_idx = None
             if n_press == 2 and btn == 1:
                 self._open_console_for(hit_node.id)
         else:
-            hit_link = self._hit_link(wx, wy)
-            self.selected_node_id = None
-            self.selected_link_id = hit_link.id if hit_link else None
+            hit_note = self._hit_note(wx, wy)
+            if hit_note is not None:
+                self.selected_note_idx = hit_note
+                self.selected_node_id = None
+                self.selected_link_id = None
+                if n_press == 2 and btn == 1:
+                    note = self.topo.notes[hit_note]
+                    self._prompt_note_dialog(note.x, note.y, existing_idx=hit_note)
+            else:
+                hit_link = self._hit_link(wx, wy)
+                self.selected_node_id = None
+                self.selected_note_idx = None
+                self.selected_link_id = hit_link.id if hit_link else None
         self.canvas.queue_draw()
 
     def _begin_wire_from(self, node_id: str, if_name: str) -> None:
-        self._set_cable_mode(True)
+        self._set_tool_mode("cable")
         self._wire_src = (node_id, if_name)
         node = self.topo.resolve_node(node_id)
         self._hover_wx, self._hover_wy = node.x, node.y
@@ -788,22 +826,138 @@ class EnspWindow(Gtk.ApplicationWindow):
         self._refresh_all()
         self._set_status(f"Capturing -> {path}")
 
+    def _show_note_context_menu(self, note_idx: int, x: float, y: float) -> None:
+        if not (0 <= note_idx < len(self.topo.notes)):
+            return
+        note = self.topo.notes[note_idx]
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+
+        b_edit = Gtk.Button()
+        b_edit.add_css_class("flat")
+        b_edit.set_child(Gtk.Label(label=self._tr("edit_note"), xalign=0.0))
+        b_edit.connect(
+            "clicked",
+            lambda _b, pp=pop, n=note, idx=note_idx: (pp.popdown(), self._prompt_note_dialog(n.x, n.y, existing_idx=idx)),
+        )
+        box.append(b_edit)
+
+        b_del = Gtk.Button()
+        b_del.add_css_class("flat")
+        b_del.add_css_class("destructive-action")
+        b_del.set_child(Gtk.Label(label=self._tr("delete_note"), xalign=0.0))
+        b_del.connect("clicked", lambda _b, pp=pop, idx=note_idx: (pp.popdown(), self._delete_note(idx)))
+        box.append(b_del)
+
+        pop.set_child(box)
+        self._popup_menu_at(pop, x, y)
+
+    def _show_canvas_context_menu(self, wx: float, wy: float, x: float, y: float) -> None:
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+
+        b_add = Gtk.Button()
+        b_add.add_css_class("flat")
+        b_add.set_child(Gtk.Label(label=self._tr("add_note"), xalign=0.0))
+        b_add.connect("clicked", lambda _b, pp=pop: (pp.popdown(), self._prompt_note_dialog(wx, wy)))
+        box.append(b_add)
+
+        b_rst = Gtk.Button()
+        b_rst.add_css_class("flat")
+        b_rst.set_child(Gtk.Label(label=self._tr("zoom_reset"), xalign=0.0))
+        b_rst.connect("clicked", lambda _b, pp=pop: (pp.popdown(), self._reset_view()))
+        box.append(b_rst)
+
+        pop.set_child(box)
+        self._popup_menu_at(pop, x, y)
+
+    def _prompt_note_dialog(self, wx: float, wy: float, existing_idx: int | None = None) -> None:
+        dlg = Gtk.Window(title=self._tr("note_dialog_title"), transient_for=self, modal=True)
+        dlg.set_default_size(400, 220)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        dlg.set_child(box)
+
+        tv = Gtk.TextView()
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        buf = tv.get_buffer()
+        if existing_idx is not None and 0 <= existing_idx < len(self.topo.notes):
+            buf.set_text(self.topo.notes[existing_idx].text)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_child(tv)
+        box.append(scroll)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        b_cancel = Gtk.Button(label=self._tr("cancel"))
+        b_ok = Gtk.Button(label=self._tr("save"))
+        b_ok.add_css_class("suggested-action")
+        b_cancel.connect("clicked", lambda _b: dlg.close())
+
+        def _commit(_b=None) -> None:
+            start, end = buf.get_bounds()
+            txt = buf.get_text(start, end, False).strip()
+            if existing_idx is not None and 0 <= existing_idx < len(self.topo.notes):
+                if txt:
+                    self.topo.notes[existing_idx].text = txt
+                    self.selected_note_idx = existing_idx
+                else:
+                    self._delete_note(existing_idx)
+            elif txt:
+                self.topo.notes.append(TextNote(x=float(wx), y=float(wy), text=txt))
+                self.selected_note_idx = len(self.topo.notes) - 1
+                self.selected_node_id = None
+                self.selected_link_id = None
+            dlg.close()
+            if self.tool_mode == "note":
+                self._set_tool_mode("select")
+            else:
+                self._refresh_all()
+
+        b_ok.connect("clicked", _commit)
+        btns.append(b_cancel)
+        btns.append(b_ok)
+        box.append(btns)
+        dlg.present()
+        tv.grab_focus()
+
     def _on_drag_begin(self, _g: Gtk.GestureDrag, x: float, y: float) -> None:
-        if self.cable_active:
+        if self.tool_mode != "select":
             return
         wx, wy = self._screen_to_world(x, y)
         hit = self._hit_node(wx, wy)
         if hit is not None:
             self._drag_node_id = hit.id
+            self._drag_note_idx = None
             self._drag_start_x = hit.x
             self._drag_start_y = hit.y
-        else:
+            return
+        hit_note = self._hit_note(wx, wy)
+        if hit_note is not None:
+            note = self.topo.notes[hit_note]
+            self._drag_note_idx = hit_note
             self._drag_node_id = None
-            self._drag_start_x = self.pan_x
-            self._drag_start_y = self.pan_y
+            self._drag_start_x = note.x
+            self._drag_start_y = note.y
+            return
+        self._drag_node_id = None
+        self._drag_note_idx = None
+        self._drag_start_x = self.pan_x
+        self._drag_start_y = self.pan_y
 
     def _on_drag_update(self, _g: Gtk.GestureDrag, dx: float, dy: float) -> None:
-        if self.cable_active:
+        if self.tool_mode != "select":
             return
         if self._drag_node_id:
             try:
@@ -812,6 +966,10 @@ class EnspWindow(Gtk.ApplicationWindow):
                 node.y = max(40.0, self._drag_start_y + dy / self.zoom)
             except KeyError:
                 pass
+        elif self._drag_note_idx is not None and 0 <= self._drag_note_idx < len(self.topo.notes):
+            note = self.topo.notes[self._drag_note_idx]
+            note.x = max(10.0, self._drag_start_x + dx / self.zoom)
+            note.y = max(10.0, self._drag_start_y + dy / self.zoom)
         else:
             self.pan_x = self._drag_start_x + dx
             self.pan_y = self._drag_start_y + dy
@@ -819,6 +977,7 @@ class EnspWindow(Gtk.ApplicationWindow):
 
     def _on_drag_end(self, _g: Gtk.GestureDrag, _dx: float, _dy: float) -> None:
         self._drag_node_id = None
+        self._drag_note_idx = None
 
     def _on_canvas_scroll(self, _c: Gtk.EventControllerScroll, _dx: float, dy: float) -> bool:
         factor = 0.9 if dy > 0 else 1.1
@@ -877,16 +1036,24 @@ class EnspWindow(Gtk.ApplicationWindow):
             cr.line_to(nb.x, nb.y)
             cr.stroke()
 
-            # Interface labels positioned safely outside node radius/name with readable pill backdrop
+            # Short interface labels positioned safely outside node radius without crowding link midpoint
             dx, dy = nb.x - na.x, nb.y - na.y
             dist = math.hypot(dx, dy)
             if dist >= 40.0:
                 ux, uy = dx / dist, dy / dist
-                d_off = min(dist * 0.34, 54.0)
+                d_off = min(dist * 0.28, 48.0)
+                try:
+                    a_short = resolve_interface(na.model_def(), link.a_if).short
+                except ValueError:
+                    a_short = link.a_if
+                try:
+                    b_short = resolve_interface(nb.model_def(), link.b_if).short
+                except ValueError:
+                    b_short = link.b_if
                 cr.set_font_size(10.0)
                 for lx, ly, if_txt in (
-                    (na.x + ux * d_off, na.y + uy * d_off, link.a_if),
-                    (nb.x - ux * d_off, nb.y - uy * d_off, link.b_if),
+                    (na.x + ux * d_off, na.y + uy * d_off, a_short),
+                    (nb.x - ux * d_off, nb.y - uy * d_off, b_short),
                 ):
                     ext = cr.text_extents(if_txt)
                     pad_x, pad_y = 3.5, 2.0
@@ -894,7 +1061,7 @@ class EnspWindow(Gtk.ApplicationWindow):
                     ry = ly - ext.height / 2 - pad_y
                     rw = ext.width + pad_x * 2
                     rh = ext.height + pad_y * 2
-                    cr.set_source_rgba(0.06, 0.09, 0.14, 0.85)
+                    cr.set_source_rgba(0.06, 0.09, 0.14, 0.88)
                     cr.rectangle(rx, ry, rw, rh)
                     cr.fill()
                     cr.set_source_rgb(0.86, 0.91, 0.97)
@@ -921,12 +1088,32 @@ class EnspWindow(Gtk.ApplicationWindow):
                 cr.stroke()
                 cr.restore()
 
-        # Draw text notes
+        # Draw text notes (top-left anchored to match .topo txttip left/top)
         cr.set_font_size(11.5)
-        for note in self.topo.notes:
-            cr.set_source_rgba(0.95, 0.88, 0.55, 0.9)
-            for idx, line in enumerate(note.text.splitlines()):
-                cr.move_to(note.x, note.y + idx * 14)
+        self._note_rects = []
+        for idx, note in enumerate(self.topo.notes):
+            lines = note.text.splitlines() or [""]
+            max_w = max((cr.text_extents(line).width for line in lines), default=20.0)
+            line_h = 15.0
+            rx, ry = note.x - 4.0, note.y - 2.0
+            rw, rh = max(24.0, max_w + 8.0), len(lines) * line_h + 4.0
+            self._note_rects.append((rx, ry, rw, rh))
+
+            if idx == self.selected_note_idx:
+                cr.save()
+                cr.set_source_rgba(0.22, 0.74, 0.97, 0.14)
+                cr.rectangle(rx, ry, rw, rh)
+                cr.fill()
+                cr.set_source_rgb(0.22, 0.74, 0.97)
+                cr.set_line_width(1.2)
+                cr.set_dash([4.0, 3.0], 0)
+                cr.rectangle(rx, ry, rw, rh)
+                cr.stroke()
+                cr.restore()
+
+            cr.set_source_rgba(0.95, 0.88, 0.55, 0.95)
+            for lidx, line in enumerate(lines):
+                cr.move_to(note.x, note.y + 11.5 + lidx * line_h)
                 cr.show_text(line)
 
         # Draw nodes
@@ -985,6 +1172,9 @@ class EnspWindow(Gtk.ApplicationWindow):
         if self.cable_active:
             self._set_status(self._tr("hint_wire_pick_src"))
             return
+        if self.tool_mode == "note":
+            self._set_status(self._tr("hint_note_tool"))
+            return
         ready_txt = self._tr("assets_ready") if assets_ready() else self._tr("assets_missing")
         self._set_status(f"{self.topo.name} | {ready_txt} | {self._tr('hint_default')}")
 
@@ -1034,6 +1224,15 @@ class EnspWindow(Gtk.ApplicationWindow):
             self.selected_link_id = None
         self._refresh_all()
 
+    def _delete_note(self, note_idx: int) -> None:
+        if 0 <= note_idx < len(self.topo.notes):
+            del self.topo.notes[note_idx]
+        if self.selected_note_idx == note_idx:
+            self.selected_note_idx = None
+        elif self.selected_note_idx is not None and self.selected_note_idx > note_idx:
+            self.selected_note_idx -= 1
+        self._refresh_all()
+
     def _on_start_all(self) -> None:
         try:
             self.manager.start_all()
@@ -1051,6 +1250,8 @@ class EnspWindow(Gtk.ApplicationWindow):
             self._delete_node(self.selected_node_id)
         elif self.selected_link_id:
             self._delete_link(self.selected_link_id)
+        elif self.selected_note_idx is not None:
+            self._delete_note(self.selected_note_idx)
 
     def _close_console_window(self, node_id: str) -> None:
         win = self._console_windows.pop(node_id, None)
@@ -1097,7 +1298,9 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.manager = LabManager(self.topo, lab_dir=self.lab_dir, on_node_state=self._on_node_state_bg)
         self.selected_node_id = None
         self.selected_link_id = None
+        self.selected_note_idx = None
         self._wire_src = None
+        self._note_rects = []
         self._refresh_all()
 
     def _load_path(self, path: Path) -> None:
@@ -1109,7 +1312,9 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.manager = LabManager(self.topo, lab_dir=self.lab_dir, on_node_state=self._on_node_state_bg)
         self.selected_node_id = None
         self.selected_link_id = None
+        self.selected_note_idx = None
         self._wire_src = None
+        self._note_rects = []
         self._reset_view()
         self._refresh_all()
 
@@ -1184,6 +1389,7 @@ class EnspWindow(Gtk.ApplicationWindow):
         self._lbl_conn.set_label(self._tr("connections"))
         self.btn_tool_select._tile_label.set_label(self._tr("tool_pointer"))  # type: ignore[attr-defined]
         self.btn_tool_cable._tile_label.set_label(self._tr("tool_copper"))  # type: ignore[attr-defined]
+        self.btn_tool_note._tile_label.set_label(self._tr("tool_note"))  # type: ignore[attr-defined]
         for grp_key, exp in self._group_expanders:
             exp.set_label(self._tr(grp_key))
         self._refresh_all()
