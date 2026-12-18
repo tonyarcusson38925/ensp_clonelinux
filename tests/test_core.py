@@ -3,7 +3,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ensp_linux.assets import assets_ready
 from ensp_linux.config import EXAMPLES_DIR
 from ensp_linux.hosts import NativeHost, NativeHubBridge
 from ensp_linux.models import resolve_interface, resolve_model

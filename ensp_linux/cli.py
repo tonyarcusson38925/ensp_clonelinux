@@ -12,7 +12,7 @@ import tty
 from pathlib import Path
 
 from .app_icon import install_desktop_integration
-from .assets import assets_ready, init_assets
+from .assets import init_assets
 from .config import BASE_DIR, EXAMPLES_DIR, PROJECTS_DIR
 from .i18n import get_lang, set_lang
 from .models import DEVICE_MODELS

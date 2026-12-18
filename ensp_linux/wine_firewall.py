@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from .models import DeviceModel
-from .net_fabric import NetFabric, PortEndpoint
+from .net_fabric import NetFabric
 from .wine_switch import (
     _BaseWineVrpRunner,
     _COPY_DIRS,

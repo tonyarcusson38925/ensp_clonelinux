@@ -1,5 +1,4 @@
 import json
-import shutil
 import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
