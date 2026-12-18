@@ -1,0 +1,382 @@
+import json
+import shutil
+import uuid
+import xml.etree.ElementTree as ET
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from .models import DEVICE_MODELS, DeviceModel, resolve_interface, resolve_model
+
+
+def _new_uuid() -> str:
+    return str(uuid.uuid4()).upper()
+
+
+def _default_mac(seed: int) -> str:
+    # Huawei OUI style MAC 00:e0:fc:xx:xx:xx
+    b3 = (seed >> 16) & 0xFF
+    b4 = (seed >> 8) & 0xFF
+    b5 = seed & 0xFF
+    return f"00:e0:fc:{b3:02x}:{b4:02x}:{b5:02x}"
+
+
+@dataclass
+class NodeConfig:
+    id: str
+    name: str
+    model: str
+    x: float = 160.0
+    y: float = 160.0
+    mac: str = ""
+    console_port: int = 0
+    control_port: int = 0
+    ftp_port: int = 0
+    startup_cfg: str = ""
+    settings: dict = field(default_factory=dict)
+
+    def model_def(self) -> DeviceModel:
+        return resolve_model(self.model)
+
+
+@dataclass
+class LinkConfig:
+    id: str
+    a_node: str
+    a_if: str
+    b_node: str
+    b_if: str
+    line_type: str = "Copper"
+
+
+@dataclass
+class TextNote:
+    x: float
+    y: float
+    text: str
+
+
+@dataclass
+class Topology:
+    name: str = "untitled"
+    version: int = 1
+    nodes: list[NodeConfig] = field(default_factory=list)
+    links: list[LinkConfig] = field(default_factory=list)
+    notes: list[TextNote] = field(default_factory=list)
+
+    def resolve_node(self, name_or_id: str) -> NodeConfig:
+        for n in self.nodes:
+            if n.id == name_or_id or n.name == name_or_id:
+                return n
+        needle = name_or_id.lower()
+        for n in self.nodes:
+            if n.name.lower() == needle:
+                return n
+        raise KeyError(f"Node not found: {name_or_id}")
+
+    def next_name(self, model_name: str) -> str:
+        m = resolve_model(model_name)
+        existing = {n.name for n in self.nodes}
+        idx = 1
+        while f"{m.default_prefix}{idx}" in existing:
+            idx += 1
+        return f"{m.default_prefix}{idx}"
+
+    def add_node(
+        self,
+        model_name: str,
+        name: str | None = None,
+        x: float = 160.0,
+        y: float = 160.0,
+    ) -> NodeConfig:
+        m = resolve_model(model_name)
+        node_name = name or self.next_name(m.model)
+        if any(n.name == node_name for n in self.nodes):
+            raise ValueError(f"Node name already exists: {node_name}")
+        mac = _default_mac(len(self.nodes) + 1)
+        node = NodeConfig(
+            id=_new_uuid(),
+            name=node_name,
+            model=m.model,
+            x=float(x),
+            y=float(y),
+            mac=mac,
+        )
+        self.nodes.append(node)
+        return node
+
+    def remove_node(self, name_or_id: str) -> None:
+        node = self.resolve_node(name_or_id)
+        self.links = [l for l in self.links if l.a_node != node.id and l.b_node != node.id]
+        self.nodes = [n for n in self.nodes if n.id != node.id]
+
+    def used_interfaces(self, node_id: str) -> set[str]:
+        used: set[str] = set()
+        for l in self.links:
+            if l.a_node == node_id:
+                used.add(l.a_if)
+            if l.b_node == node_id:
+                used.add(l.b_if)
+        return used
+
+    def add_link(
+        self,
+        a_node_ref: str,
+        a_if: str,
+        b_node_ref: str,
+        b_if: str,
+        line_type: str = "Copper",
+    ) -> LinkConfig:
+        na = self.resolve_node(a_node_ref)
+        nb = self.resolve_node(b_node_ref)
+        if na.id == nb.id:
+            raise ValueError("Cannot connect a node to itself")
+        ia = resolve_interface(na.model_def(), a_if).name
+        ib = resolve_interface(nb.model_def(), b_if).name
+        if ia in self.used_interfaces(na.id):
+            raise ValueError(f"Interface already connected: {na.name}:{ia}")
+        if ib in self.used_interfaces(nb.id):
+            raise ValueError(f"Interface already connected: {nb.name}:{ib}")
+        link = LinkConfig(
+            id=_new_uuid(),
+            a_node=na.id,
+            a_if=ia,
+            b_node=nb.id,
+            b_if=ib,
+            line_type=line_type,
+        )
+        self.links.append(link)
+        return link
+
+    def remove_link(self, link_id: str) -> None:
+        self.links = [l for l in self.links if l.id != link_id]
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "version": self.version,
+            "nodes": [asdict(n) for n in self.nodes],
+            "links": [asdict(l) for l in self.links],
+            "notes": [asdict(t) for t in self.notes],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Topology":
+        return cls(
+            name=data.get("name", "untitled"),
+            version=int(data.get("version", 1)),
+            nodes=[NodeConfig(**n) for n in data.get("nodes", [])],
+            links=[LinkConfig(**l) for l in data.get("links", [])],
+            notes=[TextNote(**t) for t in data.get("notes", [])],
+        )
+
+    def save(self, path: str | Path) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.suffix.lower() == ".topo":
+            return self.export_topo(p)
+        p.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        return p
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Topology":
+        p = Path(path)
+        if p.suffix.lower() == ".topo":
+            return cls.import_topo(p)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return cls.from_dict(data)
+
+    @classmethod
+    def import_topo(cls, path: str | Path) -> "Topology":
+        """Import a Huawei eNSP .topo XML file and resolve sibling startup configs."""
+        p = Path(path)
+        raw = p.read_bytes()
+        # Official eNSP files declare encoding="UNICODE" (UTF-8/ASCII or UTF-16)
+        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+            text = raw.decode("utf-16")
+        else:
+            text = raw.decode("utf-8", errors="replace")
+        # Strip misleading encoding="UNICODE" header for ElementTree
+        if text.lstrip().startswith("<?xml"):
+            idx = text.find("?>")
+            if idx != -1:
+                text = text[idx + 2 :]
+        root = ET.fromstring(text)
+        topo = cls(name=p.stem)
+
+        dev_if_index_map: dict[str, list[str]] = {}
+        for dev in root.findall("./devices/dev"):
+            dev_id = dev.attrib.get("id", _new_uuid())
+            name = dev.attrib.get("name", "Dev")
+            raw_model = dev.attrib.get("model", "AR1220")
+            try:
+                m_def = resolve_model(raw_model)
+                model_name = m_def.model
+            except ValueError:
+                model_name = "AR1220"
+                m_def = DEVICE_MODELS[model_name]
+
+            cx = float(dev.attrib.get("cx", dev.attrib.get("edit_left", "160")))
+            cy = float(dev.attrib.get("cy", dev.attrib.get("edit_top", "160")))
+            mac = dev.attrib.get("system_mac", "").replace("-", ":").lower()
+            if not mac:
+                mac = _default_mac(len(topo.nodes) + 1)
+
+            # Build flat index->interface_name list from <slot><interface .../>
+            idx_names: list[str] = []
+            for slot in dev.findall("./slot"):
+                for iface_el in slot.findall("./interface"):
+                    iname = iface_el.attrib.get("interfacename", "Ethernet")
+                    cnt = int(iface_el.attrib.get("count", "0"))
+                    for k in range(cnt):
+                        cand = f"{iname}0/0/{k}"
+                        try:
+                            idx_names.append(resolve_interface(m_def, cand).name)
+                        except ValueError:
+                            if m_def.interfaces and len(idx_names) < len(m_def.interfaces):
+                                idx_names.append(m_def.interfaces[len(idx_names)].name)
+                            else:
+                                idx_names.append(cand)
+            dev_if_index_map[dev_id] = idx_names
+
+            # Locate sibling vrpcfg.zip or vrpcfg.cfg if present
+            startup_cfg = ""
+            dev_dir = p.parent / dev_id
+            if dev_dir.is_dir():
+                for cand_name in ("vrpcfg.zip", "vrpcfg.cfg", "flash.efz"):
+                    cand_file = dev_dir / cand_name
+                    if cand_file.exists():
+                        startup_cfg = str(cand_file)
+                        break
+
+            topo.nodes.append(
+                NodeConfig(
+                    id=dev_id,
+                    name=name,
+                    model=model_name,
+                    x=cx,
+                    y=cy,
+                    mac=mac,
+                    startup_cfg=startup_cfg,
+                )
+            )
+
+        node_by_id = {n.id: n for n in topo.nodes}
+        for line in root.findall("./lines/line"):
+            src_id = line.attrib.get("srcDeviceID", "")
+            dst_id = line.attrib.get("destDeviceID", "")
+            if src_id not in node_by_id or dst_id not in node_by_id:
+                continue
+            for pair in line.findall("./interfacePair"):
+                src_idx = int(pair.attrib.get("srcIndex", "0"))
+                dst_idx = int(pair.attrib.get("tarIndex", "0"))
+                line_name = pair.attrib.get("lineName", "Copper")
+
+                src_if_list = dev_if_index_map.get(src_id, [])
+                dst_if_list = dev_if_index_map.get(dst_id, [])
+                src_m = node_by_id[src_id].model_def()
+                dst_m = node_by_id[dst_id].model_def()
+
+                a_if = (
+                    src_if_list[src_idx]
+                    if 0 <= src_idx < len(src_if_list)
+                    else src_m.interfaces[min(src_idx, len(src_m.interfaces) - 1)].name
+                )
+                b_if = (
+                    dst_if_list[dst_idx]
+                    if 0 <= dst_idx < len(dst_if_list)
+                    else dst_m.interfaces[min(dst_idx, len(dst_m.interfaces) - 1)].name
+                )
+                try:
+                    a_if = resolve_interface(src_m, a_if).name
+                    b_if = resolve_interface(dst_m, b_if).name
+                except ValueError:
+                    continue
+                if a_if in topo.used_interfaces(src_id) or b_if in topo.used_interfaces(dst_id):
+                    continue
+                topo.links.append(
+                    LinkConfig(
+                        id=_new_uuid(),
+                        a_node=src_id,
+                        a_if=a_if,
+                        b_node=dst_id,
+                        b_if=b_if,
+                        line_type=line_name,
+                    )
+                )
+
+        for tip in root.findall("./txttips/txttip"):
+            content = tip.attrib.get("content", "").strip()
+            if content:
+                topo.notes.append(
+                    TextNote(
+                        x=float(tip.attrib.get("left", "100")),
+                        y=float(tip.attrib.get("top", "100")),
+                        text=content,
+                    )
+                )
+        return topo
+
+    def export_topo(self, path: str | Path) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        root = ET.Element("topo", version="1.2.00.390")
+        devs_el = ET.SubElement(root, "devices")
+        for idx, n in enumerate(self.nodes):
+            m = n.model_def()
+            mac_ensp = n.mac.replace(":", "-").upper()
+            dev_el = ET.SubElement(
+                devs_el,
+                "dev",
+                id=n.id,
+                name=n.name,
+                poe="0",
+                model=n.model,
+                settings="",
+                system_mac=mac_ensp,
+                com_port=str(2000 + idx),
+                bootmode="0",
+                cx=f"{n.x:.6f}",
+                cy=f"{n.y:.6f}",
+                edit_left=str(int(n.x)),
+                edit_top=str(int(n.y)),
+            )
+            slot_el = ET.SubElement(dev_el, "slot", number="slot17", isMainBoard="1")
+            ge_cnt = sum(1 for i in m.interfaces if i.name.startswith("GE"))
+            eth_cnt = sum(1 for i in m.interfaces if i.name.startswith("Ethernet"))
+            if ge_cnt:
+                ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="GE", count=str(ge_cnt))
+            if eth_cnt:
+                ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="Ethernet", count=str(eth_cnt))
+
+        node_map = {n.id: n for n in self.nodes}
+        lines_el = ET.SubElement(root, "lines")
+        for l in self.links:
+            na = node_map.get(l.a_node)
+            nb = node_map.get(l.b_node)
+            if not na or not nb:
+                continue
+            src_idx = next((i for i, iface in enumerate(na.model_def().interfaces) if iface.name == l.a_if), 0)
+            dst_idx = next((i for i, iface in enumerate(nb.model_def().interfaces) if iface.name == l.b_if), 0)
+            line_el = ET.SubElement(lines_el, "line", srcDeviceID=na.id, destDeviceID=nb.id)
+            ET.SubElement(
+                line_el,
+                "interfacePair",
+                lineName=l.line_type,
+                srcIndex=str(src_idx),
+                tarIndex=str(dst_idx),
+            )
+
+        ET.SubElement(root, "shapes")
+        tips_el = ET.SubElement(root, "txttips")
+        for note in self.notes:
+            ET.SubElement(
+                tips_el,
+                "txttip",
+                left=str(int(note.x)),
+                top=str(int(note.y)),
+                content=note.text,
+            )
+
+        xml_body = ET.tostring(root, encoding="unicode")
+        p.write_text('<?xml version="1.0" encoding="utf-8" ?>\n' + xml_body + "\n", encoding="utf-8")
+        return p

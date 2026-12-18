@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# eNSP installer & extracted/converted third-party assets (never commit)
+*.zip
+*.exe
+*.vdi
+*.qcow2
+*.raw
+*.img
+*.dat
+*.dll
+assets/
+runtime/
+projects/
+*.pcap
+
+# Local IDE / OS
+.DS_Store
+*.log

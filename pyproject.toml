@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ensp-linux"
+version = "0.1.0"
+description = "Native Linux runner and GTK4 visual workbench for Huawei eNSP"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+ensp = "ensp_linux.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ensp_linux*"]

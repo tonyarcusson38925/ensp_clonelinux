@@ -1,0 +1,284 @@
+import socket
+import struct
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+
+def alloc_free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def alloc_free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class PcapWriter:
+    """Thread-safe libpcap (.pcap) Ethernet frame capture writer."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._fh = open(self.path, "wb")
+        # Global header: magic, v2.4, tz, sigfigs, snaplen=65535, LINKTYPE_ETHERNET=1
+        self._fh.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+        self._fh.flush()
+        self.packet_count = 0
+
+    def write(self, frame: bytes) -> None:
+        now = time.time()
+        ts_sec = int(now)
+        ts_usec = int((now - ts_sec) * 1_000_000)
+        n = len(frame)
+        hdr = struct.pack("<IIII", ts_sec, ts_usec, n, n)
+        with self._lock:
+            if not self._fh.closed:
+                self._fh.write(hdr)
+                self._fh.write(frame)
+                self._fh.flush()
+                self.packet_count += 1
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._fh.closed:
+                self._fh.close()
+
+
+@dataclass
+class PortEndpoint:
+    node_id: str
+    if_name: str
+    # Either an in-process callback OR a UDP target (host, port)
+    rx_callback: Callable[[bytes], None] | None = None
+    udp_rx_sock: socket.socket | None = None
+    udp_rx_port: int = 0          # host listens here for frames FROM guest/external process
+    udp_tx_port: int = 0          # host sends frames TO guest/external process on 127.0.0.1:udp_tx_port
+    peer: "PortEndpoint | None" = None
+    captures: list[PcapWriter] = field(default_factory=list)
+    tx_bytes: int = 0
+    rx_bytes: int = 0
+    tx_frames: int = 0
+    rx_frames: int = 0
+
+
+class NetFabric:
+    """Unprivileged virtual patch-panel connecting QEMU VRP UDP tunnels and native Linux engines."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._endpoints: dict[tuple[str, str], PortEndpoint] = {}
+        self._udp_send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._running = False
+        self._threads: list[threading.Thread] = []
+        self._captures: dict[str, PcapWriter] = {}
+
+    def start(self) -> None:
+        self._running = True
+
+    def stop(self) -> None:
+        self._running = False
+        with self._lock:
+            eps = list(self._endpoints.values())
+            caps = list(self._captures.values())
+            self._endpoints.clear()
+            self._captures.clear()
+        for ep in eps:
+            if ep.udp_rx_sock is not None:
+                try:
+                    ep.udp_rx_sock.close()
+                except OSError:
+                    pass
+        for cap in caps:
+            cap.close()
+
+    def register_callback_port(
+        self,
+        node_id: str,
+        if_name: str,
+        callback: Callable[[bytes], None],
+    ) -> PortEndpoint:
+        key = (node_id, if_name)
+        with self._lock:
+            ep = self._endpoints.get(key)
+            if ep is None:
+                ep = PortEndpoint(node_id=node_id, if_name=if_name, rx_callback=callback)
+                self._endpoints[key] = ep
+            else:
+                ep.rx_callback = callback
+            return ep
+
+    def register_udp_port(
+        self,
+        node_id: str,
+        if_name: str,
+        *,
+        udp_rx_port: int | None = None,
+        udp_tx_port: int | None = None,
+    ) -> PortEndpoint:
+        """Register an external UDP-backed port (e.g. QEMU SLIRP interface tunnel).
+
+        - udp_rx_port: local 127.0.0.1 port where NetFabric receives frames from the VM.
+        - udp_tx_port: local 127.0.0.1 port (hostfwd) where NetFabric sends frames to the VM.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", udp_rx_port or 0))
+        sock.settimeout(0.3)
+        rx_port = int(sock.getsockname()[1])
+        tx_port = int(udp_tx_port) if udp_tx_port else alloc_free_udp_port()
+
+        key = (node_id, if_name)
+        with self._lock:
+            ep = self._endpoints.get(key)
+            if ep is None:
+                ep = PortEndpoint(
+                    node_id=node_id,
+                    if_name=if_name,
+                    udp_rx_sock=sock,
+                    udp_rx_port=rx_port,
+                    udp_tx_port=tx_port,
+                )
+                self._endpoints[key] = ep
+            else:
+                if ep.udp_rx_sock is not None:
+                    try:
+                        ep.udp_rx_sock.close()
+                    except OSError:
+                        pass
+                ep.udp_rx_sock = sock
+                ep.udp_rx_port = rx_port
+                ep.udp_tx_port = tx_port
+
+        t = threading.Thread(
+            target=self._udp_rx_loop,
+            args=(ep,),
+            daemon=True,
+            name=f"fabric-udp-{node_id[:8]}-{if_name}",
+        )
+        t.start()
+        self._threads.append(t)
+        return ep
+
+    def connect(self, node_a: str, if_a: str, node_b: str, if_b: str) -> None:
+        with self._lock:
+            ep_a = self._endpoints.setdefault((node_a, if_a), PortEndpoint(node_a, if_a))
+            ep_b = self._endpoints.setdefault((node_b, if_b), PortEndpoint(node_b, if_b))
+            ep_a.peer = ep_b
+            ep_b.peer = ep_a
+
+    def disconnect(self, node_a: str, if_a: str, node_b: str, if_b: str) -> None:
+        with self._lock:
+            ep_a = self._endpoints.get((node_a, if_a))
+            ep_b = self._endpoints.get((node_b, if_b))
+            if ep_a and ep_a.peer is ep_b:
+                ep_a.peer = None
+            if ep_b and ep_b.peer is ep_a:
+                ep_b.peer = None
+
+    def send_from(self, node_id: str, if_name: str, frame: bytes) -> None:
+        """Called by an in-process device (Switch/PC/Hub/FW) to transmit a frame onto the wire."""
+        if len(frame) < 14:
+            return
+        with self._lock:
+            ep = self._endpoints.get((node_id, if_name))
+            if ep is None:
+                return
+            ep.tx_frames += 1
+            ep.tx_bytes += len(frame)
+            caps = list(ep.captures)
+            peer = ep.peer
+        for cap in caps:
+            cap.write(frame)
+        if peer is not None:
+            self._deliver(peer, frame)
+
+    def _deliver(self, dest: PortEndpoint, frame: bytes) -> None:
+        with self._lock:
+            dest.rx_frames += 1
+            dest.rx_bytes += len(frame)
+            caps = list(dest.captures)
+            cb = dest.rx_callback
+            tx_port = dest.udp_tx_port
+        for cap in caps:
+            cap.write(frame)
+        if cb is not None:
+            try:
+                cb(frame)
+            except Exception:
+                pass
+        elif tx_port:
+            try:
+                self._udp_send_sock.sendto(frame, ("127.0.0.1", tx_port))
+            except OSError:
+                pass
+
+    def _udp_rx_loop(self, ep: PortEndpoint) -> None:
+        sock = ep.udp_rx_sock
+        if sock is None:
+            return
+        while self._running:
+            try:
+                data, _addr = sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            # Ignore 4-byte eNSP keepalive probes; forward valid Ethernet frames (>= 14 bytes)
+            if len(data) < 14:
+                continue
+            with self._lock:
+                ep.tx_frames += 1
+                ep.tx_bytes += len(data)
+                caps = list(ep.captures)
+                peer = ep.peer
+            for cap in caps:
+                cap.write(data)
+            if peer is not None:
+                self._deliver(peer, data)
+
+    def start_capture(self, node_id: str, if_name: str, out_path: str | Path) -> Path:
+        key_str = f"{node_id}:{if_name}"
+        writer = PcapWriter(out_path)
+        with self._lock:
+            old = self._captures.pop(key_str, None)
+            if old is not None:
+                old.close()
+            ep = self._endpoints.setdefault((node_id, if_name), PortEndpoint(node_id, if_name))
+            ep.captures = [c for c in ep.captures if c is not old]
+            ep.captures.append(writer)
+            self._captures[key_str] = writer
+        return writer.path
+
+    def stop_capture(self, node_id: str, if_name: str) -> bool:
+        key_str = f"{node_id}:{if_name}"
+        with self._lock:
+            writer = self._captures.pop(key_str, None)
+            ep = self._endpoints.get((node_id, if_name))
+            if ep and writer:
+                ep.captures = [c for c in ep.captures if c is not writer]
+        if writer is not None:
+            writer.close()
+            return True
+        return False
+
+    def stats(self) -> list[dict]:
+        with self._lock:
+            return [
+                {
+                    "node_id": ep.node_id,
+                    "if_name": ep.if_name,
+                    "tx_frames": ep.tx_frames,
+                    "rx_frames": ep.rx_frames,
+                    "tx_bytes": ep.tx_bytes,
+                    "rx_bytes": ep.rx_bytes,
+                    "connected": ep.peer is not None,
+                    "capturing": len(ep.captures) > 0,
+                }
+                for ep in self._endpoints.values()
+            ]
