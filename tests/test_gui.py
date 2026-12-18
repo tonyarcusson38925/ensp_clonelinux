@@ -60,6 +60,13 @@ class TestGui(unittest.TestCase):
             win._delete_note(0)
             self.assertEqual(len(win.topo.notes), 0)
 
+            self.assertTrue(win._on_canvas_drop(None, "USG5500", 320.0, 240.0))
+            fw = win.topo.nodes[-1]
+            self.assertEqual(fw.model, "USG5500")
+            self.assertAlmostEqual(fw.x, 320.0)
+            self.assertAlmostEqual(fw.y, 240.0)
+            self.assertFalse(win._on_canvas_drop(None, "NONEXISTENT", 100.0, 100.0))
+
             win._toggle_lang()
             win._toggle_lang()
         finally:

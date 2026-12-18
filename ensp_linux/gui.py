@@ -11,7 +11,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Rsvg", "2.0")
 gi.require_version("Vte", "3.91")
 
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, Rsvg, Vte  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango, Rsvg, Vte  # noqa: E402
 
 from .app_icon import APP_ID
 from .assets import assets_ready, init_assets
@@ -206,6 +206,7 @@ class EnspWindow(Gtk.ApplicationWindow):
         self._drag_note_idx: int | None = None
         self._drag_start_x: float = 0.0
         self._drag_start_y: float = 0.0
+        self._drop_hover: tuple[float, float] | None = None
         self._note_rects: list[tuple[float, float, float, float]] = []
         self._console_windows: dict[str, ConsoleWindow] = {}
         self._capturing_links: set[str] = set()
@@ -390,6 +391,22 @@ class EnspWindow(Gtk.ApplicationWindow):
         box.append(lbl)
         btn.set_child(box)
         btn.connect("clicked", lambda _b, mn=model_name: self._add_node_from_palette(mn))
+
+        drag_src = Gtk.DragSource.new()
+        drag_src.set_actions(Gdk.DragAction.COPY)
+        drag_src.connect(
+            "prepare",
+            lambda _s, _x, _y, mn=model_name: Gdk.ContentProvider.new_for_value(mn),
+        )
+
+        def _on_drag_begin(src: Gtk.DragSource, _drag, icon_file: str = m.icon_file) -> None:
+            drag_img = self.icons.make_image(icon_file, size=40)
+            paintable = drag_img.get_paintable()
+            if paintable is not None:
+                src.set_icon(paintable, 20, 20)
+
+        drag_src.connect("drag-begin", _on_drag_begin)
+        btn.add_controller(drag_src)
         return btn
 
     def _build_tools_popover(self) -> None:
@@ -474,6 +491,32 @@ class EnspWindow(Gtk.ApplicationWindow):
         scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
         scroll.connect("scroll", self._on_canvas_scroll)
         self.canvas.add_controller(scroll)
+
+        drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.COPY)
+        drop.connect("enter", self._on_canvas_drop_motion)
+        drop.connect("motion", self._on_canvas_drop_motion)
+        drop.connect("leave", self._on_canvas_drop_leave)
+        drop.connect("drop", self._on_canvas_drop)
+        self.canvas.add_controller(drop)
+
+    def _on_canvas_drop_motion(self, _dt: Gtk.DropTarget, x: float, y: float) -> Gdk.DragAction:
+        wx, wy = self._screen_to_world(x, y)
+        self._drop_hover = (max(40.0, wx), max(40.0, wy))
+        self.canvas.queue_draw()
+        return Gdk.DragAction.COPY
+
+    def _on_canvas_drop_leave(self, _dt: Gtk.DropTarget) -> None:
+        self._drop_hover = None
+        self.canvas.queue_draw()
+
+    def _on_canvas_drop(self, _dt: Gtk.DropTarget, value, x: float, y: float) -> bool:
+        self._drop_hover = None
+        if not isinstance(value, str) or value not in DEVICE_MODELS:
+            self.canvas.queue_draw()
+            return False
+        wx, wy = self._screen_to_world(x, y)
+        self._add_node_from_palette(value, x=max(40.0, wx), y=max(40.0, wy))
+        return True
 
     @property
     def cable_active(self) -> bool:
@@ -1156,6 +1199,19 @@ class EnspWindow(Gtk.ApplicationWindow):
             cr.move_to(node.x - ext.width / 2, node.y + 45)
             cr.show_text(node.name)
 
+        if self._drop_hover is not None:
+            hx, hy = self._drop_hover
+            cr.save()
+            cr.set_source_rgba(0.22, 0.74, 0.97, 0.25)
+            cr.arc(hx, hy, 30, 0, math.tau)
+            cr.fill()
+            cr.set_source_rgb(0.22, 0.74, 0.97)
+            cr.set_line_width(2.0)
+            cr.set_dash([5.0, 4.0], 0)
+            cr.arc(hx, hy, 30, 0, math.tau)
+            cr.stroke()
+            cr.restore()
+
         cr.restore()
 
     def _set_status(self, msg: str) -> None:
@@ -1181,13 +1237,14 @@ class EnspWindow(Gtk.ApplicationWindow):
     def _on_node_state_bg(self, _node_id: str, _state: str) -> None:
         GLib.idle_add(self._refresh_all)
 
-    def _add_node_from_palette(self, model_name: str) -> None:
+    def _add_node_from_palette(self, model_name: str, x: float | None = None, y: float | None = None) -> None:
         idx = len(self.topo.nodes)
-        x = 140.0 + (idx % 4) * 160.0
-        y = 120.0 + (idx // 4) * 140.0
-        node = self.topo.add_node(model_name, x=x, y=y)
+        nx = float(x) if x is not None else (140.0 + (idx % 4) * 160.0)
+        ny = float(y) if y is not None else (120.0 + (idx // 4) * 140.0)
+        node = self.topo.add_node(model_name, x=nx, y=ny)
         self.selected_node_id = node.id
         self.selected_link_id = None
+        self.selected_note_idx = None
         self._refresh_all()
 
     def _start_node(self, node_id: str) -> None:
