@@ -224,21 +224,17 @@ class Topology:
             if not mac:
                 mac = _default_mac(len(topo.nodes) + 1)
 
-            # Build flat index->interface_name list from <slot><interface .../>
+            # Build cumulative logical slot names from <slot><interface .../> tags
             idx_names: list[str] = []
+            type_counts: dict[str, int] = {}
             for slot in dev.findall("./slot"):
                 for iface_el in slot.findall("./interface"):
                     iname = iface_el.attrib.get("interfacename", "Ethernet")
                     cnt = int(iface_el.attrib.get("count", "0"))
+                    base_idx = type_counts.get(iname, 0)
                     for k in range(cnt):
-                        cand = f"{iname}0/0/{k}"
-                        try:
-                            idx_names.append(resolve_interface(m_def, cand).name)
-                        except ValueError:
-                            if m_def.interfaces and len(idx_names) < len(m_def.interfaces):
-                                idx_names.append(m_def.interfaces[len(idx_names)].name)
-                            else:
-                                idx_names.append(cand)
+                        idx_names.append(f"{iname}0/0/{base_idx + k}")
+                    type_counts[iname] = base_idx + cnt
             dev_if_index_map[dev_id] = idx_names
 
             # Locate sibling vrpcfg.zip or vrpcfg.cfg if present
@@ -264,37 +260,58 @@ class Topology:
             )
 
         node_by_id = {n.id: n for n in topo.nodes}
+
+        def _pick_imported_if(dev_id: str, slot_idx: int) -> str | None:
+            model_def = node_by_id[dev_id].model_def()
+            ifaces = model_def.interfaces
+            if not ifaces:
+                return None
+            used = topo.used_interfaces(dev_id)
+
+            # Non-router eNSP .topo devices index m_def.interfaces positionally (0..N-1).
+            if model_def.category != "router":
+                if 0 <= slot_idx < len(ifaces):
+                    cand = ifaces[slot_idx].name
+                    if cand not in used:
+                        return cand
+                slot_names = dev_if_index_map.get(dev_id, [])
+                if 0 <= slot_idx < len(slot_names):
+                    try:
+                        cand = resolve_interface(model_def, slot_names[slot_idx]).name
+                        if cand not in used:
+                            return cand
+                    except ValueError:
+                        pass
+                return next((i.name for i in ifaces if i.name not in used), None)
+
+            # Router (.topo GE/Ethernet/Serial slots -> AR Ethernet0/0/8 L3 + 0..7 ports).
+            slot_names = dev_if_index_map.get(dev_id, [])
+            raw_name = slot_names[slot_idx] if 0 <= slot_idx < len(slot_names) else f"GE0/0/{slot_idx}"
+            if raw_name.lower() == "ge0/0/0" and "Ethernet0/0/8" not in used:
+                return "Ethernet0/0/8"
+            try:
+                exact = resolve_interface(model_def, raw_name).name
+                if exact not in used:
+                    return exact
+            except ValueError:
+                pass
+            if "Ethernet0/0/8" not in used and any(i.name == "Ethernet0/0/8" for i in ifaces):
+                return "Ethernet0/0/8"
+            return next((i.name for i in ifaces if i.name not in used), None)
+
         for line in root.findall("./lines/line"):
             src_id = line.attrib.get("srcDeviceID", "")
             dst_id = line.attrib.get("destDeviceID", "")
-            if src_id not in node_by_id or dst_id not in node_by_id:
+            if src_id not in node_by_id or dst_id not in node_by_id or src_id == dst_id:
                 continue
             for pair in line.findall("./interfacePair"):
                 src_idx = int(pair.attrib.get("srcIndex", "0"))
                 dst_idx = int(pair.attrib.get("tarIndex", "0"))
                 line_name = pair.attrib.get("lineName", "Copper")
 
-                src_if_list = dev_if_index_map.get(src_id, [])
-                dst_if_list = dev_if_index_map.get(dst_id, [])
-                src_m = node_by_id[src_id].model_def()
-                dst_m = node_by_id[dst_id].model_def()
-
-                a_if = (
-                    src_if_list[src_idx]
-                    if 0 <= src_idx < len(src_if_list)
-                    else src_m.interfaces[min(src_idx, len(src_m.interfaces) - 1)].name
-                )
-                b_if = (
-                    dst_if_list[dst_idx]
-                    if 0 <= dst_idx < len(dst_if_list)
-                    else dst_m.interfaces[min(dst_idx, len(dst_m.interfaces) - 1)].name
-                )
-                try:
-                    a_if = resolve_interface(src_m, a_if).name
-                    b_if = resolve_interface(dst_m, b_if).name
-                except ValueError:
-                    continue
-                if a_if in topo.used_interfaces(src_id) or b_if in topo.used_interfaces(dst_id):
+                a_if = _pick_imported_if(src_id, src_idx)
+                b_if = _pick_imported_if(dst_id, dst_idx)
+                if a_if is None or b_if is None:
                     continue
                 topo.links.append(
                     LinkConfig(

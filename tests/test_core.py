@@ -49,14 +49,26 @@ class TestModelsAndTopology(unittest.TestCase):
             self.assertEqual(len(imported.links), 1)
 
     def test_import_official_example_topo(self) -> None:
+        import xml.etree.ElementTree as ET
+
         if not EXAMPLES_DIR.exists():
             self.skipTest("examples not extracted")
-        topos = list(EXAMPLES_DIR.rglob("*.topo"))
+        topos = sorted(EXAMPLES_DIR.rglob("*.topo"))
         self.assertTrue(len(topos) > 0)
-        ospf = next((t for t in topos if "OSPF" in t.name), topos[0])
+        for p in topos:
+            raw = p.read_bytes()
+            txt = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw.decode("utf-8", errors="replace")
+            if txt.lstrip().startswith("<?xml"):
+                txt = txt[txt.find("?>") + 2 :]
+            root = ET.fromstring(txt)
+            xml_devs = len(root.findall("./devices/dev"))
+            xml_pairs = len(root.findall("./lines/line/interfacePair"))
+            topo = Topology.import_topo(p)
+            self.assertEqual(len(topo.nodes), xml_devs, f"Node count mismatch in {p.name}")
+            self.assertEqual(len(topo.links), xml_pairs, f"Link count mismatch in {p.name}")
+
+        ospf = next((t for t in topos if "Lab 4-4" in t.name), topos[0])
         topo = Topology.import_topo(ospf)
-        self.assertGreaterEqual(len(topo.nodes), 2)
-        self.assertGreaterEqual(len(topo.links), 1)
         if "Lab 4-4" in ospf.name:
             r1 = topo.resolve_node("R1")
             self.assertEqual((r1.x, r1.y), (225.0, 518.0))

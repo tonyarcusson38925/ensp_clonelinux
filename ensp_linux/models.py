@@ -328,6 +328,9 @@ MODEL_ALIASES: dict[str, str] = {
     "AP7050DE": "AP6050DN",
     "Router": "AR1220",
     "Switch": "S5700",
+    "Laptop": "PC",
+    "STA": "PC",
+    "MCS": "Server",
 }
 
 
