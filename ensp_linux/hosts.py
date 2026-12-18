@@ -9,7 +9,25 @@ from typing import Callable
 
 from .models import DeviceModel
 from .net_fabric import NetFabric, alloc_free_tcp_port
-from .switch_vrp import _checksum, _mac_bytes, _mac_str
+
+
+def _mac_bytes(mac: str) -> bytes:
+    return bytes.fromhex(mac.replace(":", "").replace("-", ""))
+
+
+def _mac_str(b: bytes) -> str:
+    return ":".join(f"{x:02x}" for x in b[:6])
+
+
+def _checksum(data: bytes) -> int:
+    if len(data) % 2 == 1:
+        data += b"\x00"
+    s = 0
+    for i in range(0, len(data), 2):
+        s += (data[i] << 8) + data[i + 1]
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
 
 
 class NativeHost:

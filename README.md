@@ -4,13 +4,13 @@ Native Linux runner and GTK4 visual workbench for **Huawei eNSP (`V100R003C00SPC
 
 ## Features
 - **Real Huawei VRP Routers & WLAN (QEMU/KVM)**: Runs `AR1220`, `AR2220`, `AR2240`, `AR3260`, `AC6005`, `AC6605`, `AP2030DN`, `AP6050DN`, and `AD9430DN` directly via `qemu-system-i386 -enable-kvm` using the reverse-engineered `agentd` COM2 / FTP / TCP `56789` / TCP `40000` / UDP dataplane protocol — **no VirtualBox, no root privileges**.
-- **Real Huawei VRP Switches & Firewall (32-bit Wine + Native Fallback)**: Runs original Win32 `eNSP_Switch.exe` (`S5700` / `S3700`) and `eNSP_Firewall.exe` (`USG5500` with security zones, interzone policies, NAT, etc.) directly on Linux via 32-bit `wine32` (`WINEARCH=win32`) with auto-patched memory layout/Wine fixes, pure-Python stub `packet.dll`, TCP console bridge, and UDP link-keepalive dataplane bridged seamlessly into `NetFabric` — automatically preferred when Wine + assets exist (`--backend auto|wine|native`, or `ENSP_SWITCH_BACKEND=native`). Also includes fast native Linux emulation (`S3700`, `S5700`, `USG5500`) when Wine is absent or `native` is selected.
+- **Real Huawei VRP Switches & Firewall (32-bit Wine)**: Runs original Win32 `eNSP_Switch.exe` (`S5700` / `S3700`) and `eNSP_Firewall.exe` (`USG5500` with security zones, interzone policies, NAT, etc.) directly on Linux via 32-bit `wine32` (`WINEARCH=win32`) with auto-patched memory layout/Wine fixes, pure-Python stub `packet.dll`, TCP console bridge, and UDP link-keepalive dataplane bridged seamlessly into `NetFabric`.
 - **Virtual Hosts & Cloud**: Native `PC`, `Server`, `Hub`, and `Cloud` nodes with real ARP/ICMP/IPv4 stacks.
 - **GTK4 + VTE 3.91 Visual Workbench**: Topology canvas with extracted eNSP icons, drag-and-drop wiring, live link status, embedded VTE console tabs, bilingual **简体中文 / English** UI, `.topo` XML import/export, and `.pcap` packet capture.
 
 ## Requirements (Fedora / Linux)
 - `qemu-system-i386`, `qemu-img` (with `/dev/kvm`)
-- `wine` / `wine32` (32-bit Wine, optional — enables genuine Win32 `S5700`/`S3700` switches and `USG5500` firewalls)
+- `wine` / `wine32` (32-bit Wine — required for genuine Win32 `S5700`/`S3700` switches and `USG5500` firewalls)
 - `innoextract`, `unzip`
 - Python 3.10+ with PyGObject (`Gtk 4.0`, `Rsvg 2.0`, `Vte 3.91`, `GdkPixbuf 2.0`)
 

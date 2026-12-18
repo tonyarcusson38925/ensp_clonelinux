@@ -7,7 +7,6 @@ from typing import Callable
 from .config import ASSETS_DIR, IMAGES_DIR, PROJECTS_DIR
 from .hosts import NativeHost, NativeHubBridge
 from .net_fabric import NetFabric
-from .switch_vrp import NativeSwitchVrp
 from .topology import NodeConfig, Topology
 from .vrp_agent import QemuVrpRunner
 from .wine_firewall import WineFirewallRunner
@@ -74,39 +73,27 @@ class LabManager:
                 on_state=cb,
             )
 
-        if m.backend in ("native_switch", "native_fw"):
-            mode = str(
-                node.settings.get("backend")
-                or os.environ.get("ENSP_SWITCH_BACKEND")
-                or "auto"
-            ).strip().lower()
+        if m.backend in ("wine_switch", "wine_fw"):
             spec = _WINE_RUNNER_SPECS.get(m.model)
-            if spec is not None and mode in ("auto", "wine"):
-                runner_cls, exe_path, default_mac = spec
-                if wine_available() and exe_path.exists():
-                    return runner_cls(
-                        node_id=node.id,
-                        node_name=node.name,
-                        model=m,
-                        exe_path=exe_path,
-                        work_dir=wdir,
-                        fabric=self.fabric,
-                        mac=node.mac or default_mac,
-                        console_port=node.console_port,
-                        on_state=cb,
-                    )
-                if mode == "wine":
-                    raise RuntimeError(
-                        f"Wine backend requested for {node.name} ({m.model}), "
-                        f"but wine32/wine or {exe_path} is missing."
-                    )
-            return NativeSwitchVrp(
+            if spec is None:
+                raise ValueError(f"Unsupported Wine device model: {m.model}")
+            runner_cls, exe_path, default_mac = spec
+            if not wine_available():
+                raise RuntimeError(
+                    f"Wine (wine32/wine) is required to run {node.name} ({m.model})."
+                )
+            if not exe_path.exists():
+                raise FileNotFoundError(
+                    f"Missing Win32 binary {exe_path} for {m.model}. Run ./ensp init-assets first."
+                )
+            return runner_cls(
                 node_id=node.id,
                 node_name=node.name,
                 model=m,
+                exe_path=exe_path,
                 work_dir=wdir,
                 fabric=self.fabric,
-                mac=node.mac or "00:e0:fc:00:01:01",
+                mac=node.mac or default_mac,
                 console_port=node.console_port,
                 on_state=cb,
             )

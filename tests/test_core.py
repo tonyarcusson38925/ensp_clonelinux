@@ -7,7 +7,6 @@ from ensp_linux.config import EXAMPLES_DIR
 from ensp_linux.hosts import NativeHost, NativeHubBridge
 from ensp_linux.models import resolve_interface, resolve_model
 from ensp_linux.net_fabric import NetFabric
-from ensp_linux.switch_vrp import NativeSwitchVrp
 from ensp_linux.topology import Topology
 from ensp_linux.vrp_agent import _build_static_config_packet
 
@@ -94,111 +93,8 @@ class TestModelsAndTopology(unittest.TestCase):
         self.assertTrue(dev_reconstructed.startswith(b"12345678-1234-1234-1234-1234567890AB\x00"))
 
 
-class TestNativeSwitchAndHosts(unittest.TestCase):
-    def test_switch_vlan_isolation_and_intervlan_routing_and_pcap(self) -> None:
-        fabric = NetFabric()
-        fabric.start()
-        with tempfile.TemporaryDirectory() as tmp:
-            sw = NativeSwitchVrp(
-                node_id="sw1",
-                node_name="LSW1",
-                model=resolve_model("S5700"),
-                work_dir=Path(tmp) / "sw1",
-                fabric=fabric,
-                mac="00:e0:fc:10:00:01",
-            )
-            pc1 = NativeHost(
-                node_id="pc1",
-                node_name="PC1",
-                model=resolve_model("PC"),
-                work_dir=Path(tmp) / "pc1",
-                fabric=fabric,
-                mac="00:e0:fc:aa:00:01",
-            )
-            pc2 = NativeHost(
-                node_id="pc2",
-                node_name="PC2",
-                model=resolve_model("PC"),
-                work_dir=Path(tmp) / "pc2",
-                fabric=fabric,
-                mac="00:e0:fc:aa:00:02",
-            )
-            pc3 = NativeHost(
-                node_id="pc3",
-                node_name="PC3",
-                model=resolve_model("PC"),
-                work_dir=Path(tmp) / "pc3",
-                fabric=fabric,
-                mac="00:e0:fc:aa:00:03",
-            )
-            try:
-                sw.start()
-                pc1.start()
-                pc2.start()
-                pc3.start()
-                fabric.connect("pc1", "Ethernet0/0/1", "sw1", "GE0/0/1")
-                fabric.connect("pc2", "Ethernet0/0/1", "sw1", "GE0/0/2")
-                fabric.connect("pc3", "Ethernet0/0/1", "sw1", "GE0/0/3")
-
-                pcap_path = Path(tmp) / "sw_g1.pcap"
-                fabric.start_capture("sw1", "GE0/0/1", pcap_path)
-
-                ctx = {"mode": "user", "if_name": "", "vlan_id": 1, "vlanif": 1}
-                for cmd in [
-                    "system-view",
-                    "vlan batch 10 20",
-                    "interface GigabitEthernet0/0/1",
-                    "port link-type access",
-                    "port default vlan 10",
-                    "quit",
-                    "interface GigabitEthernet0/0/2",
-                    "port link-type access",
-                    "port default vlan 10",
-                    "quit",
-                    "interface GigabitEthernet0/0/3",
-                    "port link-type access",
-                    "port default vlan 20",
-                    "quit",
-                    "interface Vlanif10",
-                    "ip address 192.168.10.254 24",
-                    "quit",
-                    "interface Vlanif20",
-                    "ip address 192.168.20.254 24",
-                    "save",
-                ]:
-                    sw.exec_line(cmd, ctx)
-
-                pc1.configure_ip("192.168.10.1", "24", "192.168.10.254")
-                pc2.configure_ip("192.168.10.2", "24", "192.168.10.254")
-                pc3.configure_ip("192.168.20.1", "24", "192.168.20.254")
-
-                # Same VLAN L2 ping
-                out_same = "\n".join(pc1.ping("192.168.10.2", count=2))
-                self.assertIn("2 received", out_same)
-
-                # Inter-VLAN L3 routing via switch Vlanif10/Vlanif20
-                # First prime ARP from PC3 -> GW or let LSW1 learn PC3
-                pc3.ping("192.168.20.254", count=1)
-                out_routed = "\n".join(pc1.ping("192.168.20.1", count=2))
-                self.assertIn("2 received", out_routed)
-
-                # Switch CLI ping & MAC table check
-                out_sw_ping = "\n".join(sw.ping("192.168.10.1", count=2))
-                self.assertIn("2 packet(s) received", out_sw_ping)
-                mac_disp = sw.exec_line("display mac-address", ctx)
-                self.assertIn("GE0/0/1", mac_disp)
-
-                fabric.stop_capture("sw1", "GE0/0/1")
-                self.assertTrue(pcap_path.exists())
-                self.assertGreater(pcap_path.stat().st_size, 24)
-            finally:
-                pc1.stop()
-                pc2.stop()
-                pc3.stop()
-                sw.stop()
-                fabric.stop()
-
-    def test_hub_repeater(self) -> None:
+class TestNativeHostsAndFabric(unittest.TestCase):
+    def test_hub_repeater_and_pcap_capture(self) -> None:
         fabric = NetFabric()
         fabric.start()
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,10 +107,15 @@ class TestNativeSwitchAndHosts(unittest.TestCase):
                 pc2.start()
                 fabric.connect("pc1", "Ethernet0/0/1", "hub1", "Ethernet0/0/1")
                 fabric.connect("pc2", "Ethernet0/0/1", "hub1", "Ethernet0/0/2")
+                pcap_path = Path(tmp) / "pc1.pcap"
+                fabric.start_capture("pc1", "Ethernet0/0/1", pcap_path)
                 pc1.configure_ip("10.1.1.1", "24")
                 pc2.configure_ip("10.1.1.2", "24")
                 out = "\n".join(pc1.ping("10.1.1.2", count=2))
                 self.assertIn("2 received", out)
+                fabric.stop_capture("pc1", "Ethernet0/0/1")
+                self.assertTrue(pcap_path.exists())
+                self.assertGreater(pcap_path.stat().st_size, 24)
             finally:
                 pc1.stop()
                 pc2.stop()
@@ -233,13 +134,13 @@ class TestCliWorkflow(unittest.TestCase):
             env["ENSP_PROJECTS_DIR"] = str(Path(tmp) / "projects")
             lab = str(Path(tmp) / "cli_lab.ensp.json")
             subprocess.run([ensp_bin, "init", lab, "--name", "cli_lab"], check=True, env=env, stdout=subprocess.DEVNULL)
-            subprocess.run([ensp_bin, "add-node", lab, "S5700", "--name", "LSW1"], check=True, env=env, stdout=subprocess.DEVNULL)
+            subprocess.run([ensp_bin, "add-node", lab, "Hub", "--name", "HUB1"], check=True, env=env, stdout=subprocess.DEVNULL)
             subprocess.run([ensp_bin, "add-node", lab, "PC", "--name", "PC1"], check=True, env=env, stdout=subprocess.DEVNULL)
-            subprocess.run([ensp_bin, "add-link", lab, "LSW1:GE0/0/1", "PC1:Ethernet0/0/1"], check=True, env=env, stdout=subprocess.DEVNULL)
+            subprocess.run([ensp_bin, "add-link", lab, "HUB1:Ethernet0/0/1", "PC1:Ethernet0/0/1"], check=True, env=env, stdout=subprocess.DEVNULL)
             subprocess.run([ensp_bin, "up", "-d", lab], check=True, env=env, stdout=subprocess.DEVNULL)
             try:
                 st = subprocess.run([ensp_bin, "status", lab], check=True, env=env, capture_output=True, text=True)
-                self.assertIn("LSW1", st.stdout)
+                self.assertIn("HUB1", st.stdout)
                 self.assertIn("running", st.stdout)
             finally:
                 subprocess.run([ensp_bin, "down", lab], check=True, env=env, stdout=subprocess.DEVNULL)
@@ -261,53 +162,33 @@ class TestWineSwitchHelpers(unittest.TestCase):
         self.assertIn(b"4.1.0.2980\x00", raw)
 
     def test_switch_backend_selection(self) -> None:
-        import os
         from unittest import mock
-        from ensp_linux.switch_vrp import NativeSwitchVrp
         from ensp_linux.vm import LabManager
         from ensp_linux.wine_firewall import WineFirewallRunner
         from ensp_linux.wine_switch import WineSwitchRunner
 
         with tempfile.TemporaryDirectory() as tmp:
             topo = Topology("be_test")
-            n_nat = topo.add_node("S5700", name="SW_NAT")
-            n_nat.settings["backend"] = "native"
-            n_wine = topo.add_node("S5700", name="SW_WINE")
-            n_wine.settings["backend"] = "wine"
-            n_auto = topo.add_node("S5700", name="SW_AUTO")
-
-            fw_nat = topo.add_node("USG5500", name="FW_NAT")
-            fw_nat.settings["backend"] = "native"
-            fw_wine = topo.add_node("USG5500", name="FW_WINE")
-            fw_wine.settings["backend"] = "wine"
-            fw_auto = topo.add_node("USG5500", name="FW_AUTO")
+            sw = topo.add_node("S5700", name="SW1")
+            fw = topo.add_node("USG5500", name="FW1")
 
             mgr = LabManager(topo, lab_dir=Path(tmp) / "lab")
             try:
-                self.assertIsInstance(mgr._create_runner(n_nat), NativeSwitchVrp)
-                self.assertIsInstance(mgr._create_runner(fw_nat), NativeSwitchVrp)
-
                 with mock.patch("ensp_linux.vm.wine_available", return_value=False):
                     with self.assertRaises(RuntimeError):
-                        mgr._create_runner(n_wine)
+                        mgr._create_runner(sw)
                     with self.assertRaises(RuntimeError):
-                        mgr._create_runner(fw_wine)
-                    self.assertIsInstance(mgr._create_runner(n_auto), NativeSwitchVrp)
-                    self.assertIsInstance(mgr._create_runner(fw_auto), NativeSwitchVrp)
+                        mgr._create_runner(fw)
 
                 exe = Path("assets/wine_bins/LSW/s5700/eNSP_Switch.exe")
                 if exe.exists():
                     with mock.patch("ensp_linux.vm.wine_available", return_value=True):
-                        self.assertIsInstance(mgr._create_runner(n_auto), WineSwitchRunner)
-                        with mock.patch.dict(os.environ, {"ENSP_SWITCH_BACKEND": "native"}):
-                            self.assertIsInstance(mgr._create_runner(n_auto), NativeSwitchVrp)
+                        self.assertIsInstance(mgr._create_runner(sw), WineSwitchRunner)
 
                 fw_exe = Path("assets/wine_bins/FW/USG5500/eNSP_Firewall.exe")
                 if fw_exe.exists():
                     with mock.patch("ensp_linux.vm.wine_available", return_value=True):
-                        self.assertIsInstance(mgr._create_runner(fw_auto), WineFirewallRunner)
-                        with mock.patch.dict(os.environ, {"ENSP_SWITCH_BACKEND": "native"}):
-                            self.assertIsInstance(mgr._create_runner(fw_auto), NativeSwitchVrp)
+                        self.assertIsInstance(mgr._create_runner(fw), WineFirewallRunner)
             finally:
                 mgr.stop_all()
 
@@ -344,8 +225,7 @@ class TestWineSwitchHelpers(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             topo = Topology("rt_cb_test")
-            n = topo.add_node("S5700", name="SW1")
-            n.settings["backend"] = "native"
+            n = topo.add_node("PC", name="PC1")
             mgr = LabManager(topo, lab_dir=Path(tmp) / "lab")
             try:
                 runner = mgr.start_node(n.id)

@@ -20,7 +20,7 @@ class InterfaceDef:
 class DeviceModel:
     model: str
     category: str          # router | switch | wlan | firewall | host | hub | cloud
-    backend: str           # qemu_vrp | native_switch | native_fw | native_pc | native_server | native_hub | native_cloud
+    backend: str           # qemu_vrp | wine_switch | wine_fw | native_pc | native_server | native_hub | native_cloud
     ram_mb: int
     base_image: str | None
     device_type_id: int
@@ -164,25 +164,25 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
     "S3700": DeviceModel(
         model="S3700",
         category="switch",
-        backend="native_switch",
+        backend="wine_switch",
         ram_mb=64,
         base_image=None,
         device_type_id=101,
         icon_file="37-26C-HI.png",
         default_prefix="LSW",
-        description="Huawei S3700-26C-HI L2/L3 Switch (Native VRP Engine)",
+        description="Huawei S3700-26C-HI L2/L3 Switch (Win32 VRP via Wine)",
         interfaces=_s3700_interfaces(),
     ),
     "S5700": DeviceModel(
         model="S5700",
         category="switch",
-        backend="native_switch",
+        backend="wine_switch",
         ram_mb=64,
         base_image=None,
         device_type_id=102,
         icon_file="S5700-28C-HI.png",
         default_prefix="LSW",
-        description="Huawei S5700-28C-HI L2/L3 Switch (Native VRP Engine)",
+        description="Huawei S5700-28C-HI L2/L3 Switch (Win32 VRP via Wine)",
         interfaces=_ge_interfaces(24, start_num=1),
     ),
     "AC6005": DeviceModel(
@@ -248,13 +248,13 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
     "USG5500": DeviceModel(
         model="USG5500",
         category="firewall",
-        backend="native_fw",
+        backend="wine_fw",
         ram_mb=64,
         base_image=None,
         device_type_id=103,
         icon_file="FW-USG5500.png",
         default_prefix="FW",
-        description="Huawei USG5500 Security Firewall (Native VRP Zone/ACL/NAT Engine)",
+        description="Huawei USG5500 Security Firewall (Win32 VRP via Wine)",
         interfaces=_ge_interfaces(4, start_num=0),
     ),
     "PC": DeviceModel(

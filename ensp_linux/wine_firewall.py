@@ -242,9 +242,7 @@ class WineFirewallRunner(_BaseWineVrpRunner):
             return
         cmd = wine_command()
         if cmd is None:
-            raise RuntimeError(
-                "Wine is not installed on this system (install wine / wine32 or use --backend native)."
-            )
+            raise RuntimeError("Wine is not installed on this system (install wine / wine32).")
 
         prefix = ensure_wine_prefix()
         exe_link = self._prepare_workdir()
