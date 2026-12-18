@@ -31,23 +31,29 @@ PALETTE_GROUPS = [
 ]
 
 _TILE_CSS = """
-.device-tile {
+button.device-tile {
+    border-radius: 8px;
     padding: 4px 2px;
-    min-width: 62px;
-    min-height: 60px;
+    min-width: 58px;
+    min-height: 56px;
 }
 .device-tile-label {
     font-size: 10px;
 }
-.tool-tile {
+togglebutton.tool-tile {
+    border-radius: 8px;
     padding: 5px 4px;
     min-width: 84px;
-    min-height: 50px;
+    min-height: 46px;
 }
 .menu-header {
     font-weight: bold;
     opacity: 0.8;
     padding: 4px 8px;
+}
+button.example-item {
+    border-radius: 6px;
+    padding: 5px 8px;
 }
 """
 
@@ -213,7 +219,7 @@ class EnspWindow(Gtk.ApplicationWindow):
         provider = Gtk.CssProvider()
         provider.load_from_string(_TILE_CSS)
         Gtk.StyleContext.add_provider_for_display(
-            disp, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            disp, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1
         )
 
     def _tr(self, key: str) -> str:
@@ -266,12 +272,12 @@ class EnspWindow(Gtk.ApplicationWindow):
 
         # Workspace: compact left device palette + full canvas
         main_hpaned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        main_hpaned.set_position(228)
+        main_hpaned.set_position(242)
         self.set_child(main_hpaned)
 
         sidebar_scroll = Gtk.ScrolledWindow()
         sidebar_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        sidebar_scroll.set_size_request(210, -1)
+        sidebar_scroll.set_size_request(238, -1)
 
         sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         sidebar_box.set_margin_top(6)
@@ -309,8 +315,9 @@ class EnspWindow(Gtk.ApplicationWindow):
             flow = Gtk.FlowBox()
             flow.set_selection_mode(Gtk.SelectionMode.NONE)
             flow.set_homogeneous(True)
+            flow.set_halign(Gtk.Align.START)
             flow.set_max_children_per_line(3)
-            flow.set_min_children_per_line(2)
+            flow.set_min_children_per_line(3)
             flow.set_column_spacing(4)
             flow.set_row_spacing(4)
 
@@ -362,15 +369,16 @@ class EnspWindow(Gtk.ApplicationWindow):
         m = DEVICE_MODELS[model_name]
         btn = Gtk.Button()
         btn.add_css_class("device-tile")
+        btn.set_size_request(58, 56)
         btn.set_tooltip_text(m.description)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
 
-        img = self.icons.make_image(m.icon_file, size=30)
+        img = self.icons.make_image(m.icon_file, size=26)
 
         lbl = Gtk.Label(label=model_name)
         lbl.add_css_class("device-tile-label")
         lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        lbl.set_max_width_chars(8)
+        lbl.set_max_width_chars(7)
         box.append(img)
         box.append(lbl)
         btn.set_child(box)
@@ -406,6 +414,7 @@ class EnspWindow(Gtk.ApplicationWindow):
         box.set_margin_bottom(6)
         box.set_margin_start(6)
         box.set_margin_end(6)
+        box.set_size_request(340, -1)
 
         if EXAMPLES_DIR.exists():
             topos = sorted(EXAMPLES_DIR.rglob("*.topo"))
@@ -414,9 +423,13 @@ class EnspWindow(Gtk.ApplicationWindow):
                 title = f"{rel.parent.name} / {tp.stem}" if rel.parent != Path(".") and rel.parent.name != tp.stem else tp.stem
                 btn = Gtk.Button()
                 btn.add_css_class("flat")
+                btn.add_css_class("example-item")
+                btn.set_hexpand(True)
                 btn.set_tooltip_text(str(rel))
                 lbl = Gtk.Label(label=title, xalign=0.0)
-                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl.set_hexpand(True)
+                lbl.set_wrap(True)
+                lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
                 btn.set_child(lbl)
                 btn.connect("clicked", lambda _b, p=tp, pp=pop: (pp.popdown(), self._load_path(p)))
                 box.append(btn)
@@ -426,7 +439,9 @@ class EnspWindow(Gtk.ApplicationWindow):
 
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_min_content_width(360)
+        scroll.set_min_content_width(350)
+        scroll.set_max_content_width(380)
+        scroll.set_propagate_natural_width(False)
         scroll.set_max_content_height(440)
         scroll.set_propagate_natural_height(True)
         scroll.set_child(box)
@@ -862,17 +877,29 @@ class EnspWindow(Gtk.ApplicationWindow):
             cr.line_to(nb.x, nb.y)
             cr.stroke()
 
-            # Interface labels near endpoints
-            cr.set_font_size(10.5)
-            cr.set_source_rgb(0.85, 0.90, 0.96)
-            lx1 = na.x + (nb.x - na.x) * 0.22
-            ly1 = na.y + (nb.y - na.y) * 0.22
-            lx2 = na.x + (nb.x - na.x) * 0.78
-            ly2 = na.y + (nb.y - na.y) * 0.78
-            cr.move_to(lx1 + 4, ly1 - 4)
-            cr.show_text(link.a_if)
-            cr.move_to(lx2 + 4, ly2 - 4)
-            cr.show_text(link.b_if)
+            # Interface labels positioned safely outside node radius/name with readable pill backdrop
+            dx, dy = nb.x - na.x, nb.y - na.y
+            dist = math.hypot(dx, dy)
+            if dist >= 40.0:
+                ux, uy = dx / dist, dy / dist
+                d_off = min(dist * 0.34, 54.0)
+                cr.set_font_size(10.0)
+                for lx, ly, if_txt in (
+                    (na.x + ux * d_off, na.y + uy * d_off, link.a_if),
+                    (nb.x - ux * d_off, nb.y - uy * d_off, link.b_if),
+                ):
+                    ext = cr.text_extents(if_txt)
+                    pad_x, pad_y = 3.5, 2.0
+                    rx = lx - ext.width / 2 - pad_x
+                    ry = ly - ext.height / 2 - pad_y
+                    rw = ext.width + pad_x * 2
+                    rh = ext.height + pad_y * 2
+                    cr.set_source_rgba(0.06, 0.09, 0.14, 0.85)
+                    cr.rectangle(rx, ry, rw, rh)
+                    cr.fill()
+                    cr.set_source_rgb(0.86, 0.91, 0.97)
+                    cr.move_to(lx - ext.width / 2, ly + ext.height / 2 - 1)
+                    cr.show_text(if_txt)
 
             if link.id in self._capturing_links:
                 mx = (na.x + nb.x) / 2
@@ -935,11 +962,11 @@ class EnspWindow(Gtk.ApplicationWindow):
             cr.arc(node.x + 22, node.y - 22, 5.5, 0, math.tau)
             cr.fill()
 
-            # Name label
+            # Name label placed cleanly below selection ring
             cr.set_font_size(12.5)
             ext = cr.text_extents(node.name)
             cr.set_source_rgb(0.95, 0.97, 1.0)
-            cr.move_to(node.x - ext.width / 2, node.y + 38)
+            cr.move_to(node.x - ext.width / 2, node.y + 45)
             cr.show_text(node.name)
 
         cr.restore()
