@@ -85,6 +85,8 @@ def _cmd_add_node(args: argparse.Namespace) -> int:
     p = Path(args.file)
     topo = Topology.load(p)
     node = topo.add_node(args.model, name=args.name, x=args.x, y=args.y)
+    if getattr(args, "backend", None):
+        node.settings["backend"] = args.backend
     topo.save(p)
     print(f"Added {node.name} ({node.model}) id={node.id}")
     return 0
@@ -365,6 +367,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--name")
     p_an.add_argument("--x", type=float, default=200.0)
     p_an.add_argument("--y", type=float, default=200.0)
+    p_an.add_argument("--backend", choices=("auto", "native", "wine"), help="Switch execution backend")
     p_an.set_defaults(func=_cmd_add_node)
 
     p_rn = sub.add_parser("rm-node", help="Remove a node from a topology")

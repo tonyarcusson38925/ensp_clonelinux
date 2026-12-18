@@ -224,3 +224,52 @@ class TestCliWorkflow(unittest.TestCase):
                 self.assertIn("running", st.stdout)
             finally:
                 subprocess.run([ensp_bin, "down", lab], check=True, env=env, stdout=subprocess.DEVNULL)
+
+
+class TestWineSwitchHelpers(unittest.TestCase):
+    def test_stub_packet_dll_pe_exports(self) -> None:
+        import struct
+        from ensp_linux.wine_switch import _WINPCAP_EXPORTS, build_stub_packet_dll
+
+        raw = build_stub_packet_dll()
+        self.assertEqual(raw[:2], b"MZ")
+        pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+        self.assertEqual(raw[pe_off : pe_off + 4], b"PE\x00\x00")
+        machine = struct.unpack_from("<H", raw, pe_off + 4)[0]
+        self.assertEqual(machine, 0x014C)
+        for sym in _WINPCAP_EXPORTS:
+            self.assertIn(sym.encode("ascii") + b"\x00", raw)
+
+    def test_switch_backend_selection(self) -> None:
+        import os
+        from unittest import mock
+        from ensp_linux.switch_vrp import NativeSwitchVrp
+        from ensp_linux.vm import LabManager
+        from ensp_linux.wine_switch import WineSwitchRunner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            topo = Topology("be_test")
+            n_nat = topo.add_node("S5700", name="SW_NAT")
+            n_nat.settings["backend"] = "native"
+            n_wine = topo.add_node("S5700", name="SW_WINE")
+            n_wine.settings["backend"] = "wine"
+            n_auto = topo.add_node("S5700", name="SW_AUTO")
+
+            mgr = LabManager(topo, lab_dir=Path(tmp) / "lab")
+            try:
+                self.assertIsInstance(mgr._create_runner(n_nat), NativeSwitchVrp)
+
+                with mock.patch("ensp_linux.vm.wine_available", return_value=False):
+                    with self.assertRaises(RuntimeError):
+                        mgr._create_runner(n_wine)
+                    self.assertIsInstance(mgr._create_runner(n_auto), NativeSwitchVrp)
+
+                exe = Path("assets/wine_bins/LSW/s5700/eNSP_Switch.exe")
+                if exe.exists():
+                    with mock.patch("ensp_linux.vm.wine_available", return_value=True):
+                        self.assertIsInstance(mgr._create_runner(n_auto), WineSwitchRunner)
+                        with mock.patch.dict(os.environ, {"ENSP_SWITCH_BACKEND": "native"}):
+                            self.assertIsInstance(mgr._create_runner(n_auto), NativeSwitchVrp)
+            finally:
+                mgr.stop_all()
+

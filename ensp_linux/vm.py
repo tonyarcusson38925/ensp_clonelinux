@@ -64,10 +64,14 @@ class LabManager:
             )
 
         if m.backend in ("native_switch", "native_fw"):
-            if node.settings.get("backend") == "wine" and wine_available():
-                sub = "FW/USG5500/eNSP_Firewall.exe" if m.model == "USG5500" else f"LSW/{m.model.lower()}/eNSP_Switch.exe"
-                exe_path = ASSETS_DIR / "wine_bins" / sub
-                if exe_path.exists():
+            mode = str(
+                node.settings.get("backend")
+                or os.environ.get("ENSP_SWITCH_BACKEND")
+                or "auto"
+            ).strip().lower()
+            if m.model in ("S3700", "S5700") and mode in ("auto", "wine"):
+                exe_path = ASSETS_DIR / "wine_bins" / "LSW" / m.model.lower() / "eNSP_Switch.exe"
+                if wine_available() and exe_path.exists():
                     return WineSwitchRunner(
                         node_id=node.id,
                         node_name=node.name,
@@ -78,6 +82,11 @@ class LabManager:
                         mac=node.mac or "00:e0:fc:00:02:01",
                         console_port=node.console_port,
                         on_state=cb,
+                    )
+                if mode == "wine":
+                    raise RuntimeError(
+                        f"Wine backend requested for {node.name} ({m.model}), "
+                        f"but wine32/wine or {exe_path} is missing."
                     )
             return NativeSwitchVrp(
                 node_id=node.id,

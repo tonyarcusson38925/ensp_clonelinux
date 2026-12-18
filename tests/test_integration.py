@@ -5,9 +5,12 @@ import unittest
 from pathlib import Path
 
 from ensp_linux.assets import assets_ready
+from ensp_linux.config import ASSETS_DIR
+from ensp_linux.hosts import NativeHost
 from ensp_linux.models import resolve_model
 from ensp_linux.net_fabric import NetFabric
 from ensp_linux.vrp_agent import QemuVrpRunner
+from ensp_linux.wine_switch import WineSwitchRunner, wine_available
 
 
 def _vrp_cmd(sock: socket.socket, cmd: str, wait: float = 1.0) -> str:
@@ -79,4 +82,64 @@ class TestQemuVrpIntegration(unittest.TestCase):
             finally:
                 r1.stop()
                 r2.stop()
+                fabric.stop()
+
+
+class TestWineSwitchIntegration(unittest.TestCase):
+    def test_wine_s5700_boot_and_ping_host(self) -> None:
+        exe = (ASSETS_DIR / "wine_bins" / "LSW" / "s5700" / "eNSP_Switch.exe").resolve()
+        if not wine_available() or not exe.exists():
+            self.skipTest("Wine (wine32/wine) or eNSP_Switch.exe not available")
+
+        fabric = NetFabric()
+        fabric.start()
+        with tempfile.TemporaryDirectory(prefix="ensp_wine_int_") as tmp:
+            tmp_p = Path(tmp)
+            sw = WineSwitchRunner(
+                node_id="sw1",
+                node_name="LSW1",
+                model=resolve_model("S5700"),
+                exe_path=exe,
+                work_dir=tmp_p / "sw1",
+                fabric=fabric,
+                mac="00:e0:fc:21:00:01",
+            )
+            pc = NativeHost(
+                node_id="pc1",
+                node_name="PC1",
+                model=resolve_model("PC"),
+                work_dir=tmp_p / "pc1",
+                fabric=fabric,
+                mac="00:e0:fc:21:00:02",
+            )
+            try:
+                sw.start()
+                pc.start()
+                fabric.connect(pc.node_id, "Ethernet0/0/1", sw.node_id, "GE0/0/1")
+                pc.configure_ip("10.22.0.2", "24", "10.22.0.1")
+
+                deadline = time.monotonic() + 30.0
+                while sw.state != "running" and time.monotonic() < deadline:
+                    time.sleep(0.25)
+                self.assertEqual(sw.state, "running")
+
+                with socket.create_connection(("127.0.0.1", sw.console_port), timeout=5.0) as s:
+                    s.settimeout(0.5)
+                    for cmd in [
+                        "system-view",
+                        "interface GigabitEthernet 0/0/1",
+                        "stp edged-port enable",
+                        "quit",
+                        "interface Vlanif 1",
+                        "ip address 10.22.0.1 24",
+                        "quit",
+                        "quit",
+                    ]:
+                        _vrp_cmd(s, cmd, 0.35)
+
+                ping_out = "\n".join(pc.ping("10.22.0.1", count=3))
+                self.assertIn("3 received", ping_out, f"Wine S5700 ping failed:\n{ping_out}")
+            finally:
+                pc.stop()
+                sw.stop()
                 fabric.stop()
