@@ -17,7 +17,7 @@ from .app_icon import APP_ID
 from .assets import assets_ready, init_assets
 from .config import BASE_DIR, EXAMPLES_DIR, ICONS_DIR, PROJECTS_DIR
 from .i18n import get_lang, set_lang, tr
-from .models import DEVICE_MODELS, DeviceModel
+from .models import DEVICE_MODELS
 from .topology import LinkConfig, NodeConfig, Topology
 from .vm import LabManager
 
@@ -30,13 +30,44 @@ PALETTE_GROUPS = [
     ("hosts", ["PC", "Server", "Hub", "Cloud"]),
 ]
 
+_TILE_CSS = """
+.device-tile {
+    padding: 4px 2px;
+    min-width: 62px;
+    min-height: 60px;
+}
+.device-tile-label {
+    font-size: 10px;
+}
+.tool-tile {
+    padding: 5px 4px;
+    min-width: 84px;
+    min-height: 50px;
+}
+.menu-header {
+    font-weight: bold;
+    opacity: 0.8;
+    padding: 4px 8px;
+}
+"""
+
 
 class IconCache:
     """Loads extracted PNG / SVG device icons into Cairo-renderable objects."""
 
     def __init__(self) -> None:
-        self._pixbufs: dict[str, GdkPixbuf.Pixbuf] = {}
+        self._pixbufs: dict[tuple[str, int], GdkPixbuf.Pixbuf] = {}
         self._svgs: dict[str, Rsvg.Handle] = {}
+
+    def make_image(self, icon_file: str, size: int = 30) -> Gtk.Image:
+        path = ICONS_DIR / icon_file
+        if path.exists():
+            img = Gtk.Image.new_from_file(str(path))
+            img.set_pixel_size(size)
+            return img
+        img = Gtk.Image.new_from_icon_name("network-workgroup-symbolic")
+        img.set_pixel_size(size)
+        return img
 
     def draw_icon(self, cr, icon_file: str, cx: float, cy: float, size: float = 48.0) -> bool:
         path = ICONS_DIR / icon_file
@@ -58,11 +89,12 @@ class IconCache:
             handle.render_document(cr, vp)
             return True
 
-        pb = self._pixbufs.get(icon_file)
+        key = (icon_file, int(size))
+        pb = self._pixbufs.get(key)
         if pb is None:
             try:
                 pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), int(size), int(size), True)
-                self._pixbufs[icon_file] = pb
+                self._pixbufs[key] = pb
             except Exception:
                 return False
         w = pb.get_width()
@@ -73,7 +105,7 @@ class IconCache:
 
 
 class ConsoleTab(Gtk.Box):
-    """Embedded VTE 3.91 terminal connected to a node's TCP console port."""
+    """VTE 3.91 terminal connected to a node's TCP console port."""
 
     def __init__(self, node_id: str, node_name: str, port: int) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -84,7 +116,10 @@ class ConsoleTab(Gtk.Box):
         self.term = Vte.Terminal.new()
         self.term.set_hexpand(True)
         self.term.set_vexpand(True)
-        self.term.set_scrollback_lines(4000)
+        self.term.set_scrollback_lines(5000)
+        # VRP serial/telnet consoles expect ASCII BS (0x08), whereas Linux VTE defaults to DEL (0x7f).
+        self.term.set_backspace_binding(Vte.EraseBinding.ASCII_BACKSPACE)
+        self.term.set_delete_binding(Vte.EraseBinding.ASCII_DELETE)
         font = Pango.FontDescription.from_string("Monospace 10")
         self.term.set_font(font)
 
@@ -121,12 +156,25 @@ class ConsoleTab(Gtk.Box):
         )
 
 
+class ConsoleWindow(Gtk.Window):
+    """Independent TTY terminal window for a single simulated device."""
+
+    def __init__(self, parent: Gtk.Window, node_id: str, node_name: str, model_name: str, port: int) -> None:
+        super().__init__(title=f"{node_name} ({model_name}) - CLI")
+        self.set_default_size(800, 500)
+        self.set_transient_for(parent)
+        self.set_destroy_with_parent(True)
+        self.node_id = node_id
+        self.console = ConsoleTab(node_id, node_name, port)
+        self.set_child(self.console)
+
+
 class EnspWindow(Gtk.ApplicationWindow):
     """Main GTK4 visual workbench window."""
 
     def __init__(self, app: Gtk.Application, initial_file: str | None = None) -> None:
         super().__init__(application=app)
-        self.set_default_size(1340, 840)
+        self.set_default_size(1280, 800)
 
         self.lang = get_lang()
         self.topo_path: Path | None = Path(initial_file) if initial_file else None
@@ -138,19 +186,35 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.icons = IconCache()
 
         self.selected_node_id: str | None = None
-        self.wire_mode: bool = False
-        self.wire_src_node_id: str | None = None
+        self.selected_link_id: str | None = None
+        self.cable_active: bool = False
+        self._wire_src: tuple[str, str] | None = None  # (node_id, if_name)
+        self._hover_wx: float = 0.0
+        self._hover_wy: float = 0.0
+
         self.zoom: float = 1.0
         self.pan_x: float = 0.0
         self.pan_y: float = 0.0
         self._drag_node_id: str | None = None
         self._drag_start_x: float = 0.0
         self._drag_start_y: float = 0.0
-        self._console_tabs: dict[str, ConsoleTab] = {}
+        self._console_windows: dict[str, ConsoleWindow] = {}
         self._capturing_links: set[str] = set()
+        self._tool_updating = False
 
+        self._install_css()
         self._build_ui()
         self._refresh_all()
+
+    def _install_css(self) -> None:
+        disp = Gdk.Display.get_default()
+        if disp is None:
+            return
+        provider = Gtk.CssProvider()
+        provider.load_from_string(_TILE_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            disp, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
 
     def _tr(self, key: str) -> str:
         return tr(key, self.lang)
@@ -158,7 +222,7 @@ class EnspWindow(Gtk.ApplicationWindow):
     def _build_ui(self) -> None:
         self.set_title(self._tr("app_title"))
 
-        # Header bar
+        # Clean top toolbar matching eNSP workflow
         hb = Gtk.HeaderBar()
         self.set_titlebar(hb)
 
@@ -178,94 +242,97 @@ class EnspWindow(Gtk.ApplicationWindow):
         self._build_examples_popover()
         hb.pack_start(self.btn_examples)
 
-        self.btn_start_all = Gtk.Button(label=self._tr("start_all"))
-        self.btn_start_all.add_css_class("suggested-action")
-        self.btn_start_all.connect("clicked", lambda _b: self._on_start_all())
-        hb.pack_end(self.btn_start_all)
+        self.btn_more = Gtk.MenuButton(label="⚙")
+        self._build_tools_popover()
+        hb.pack_end(self.btn_more)
+
+        self.btn_lang = Gtk.Button(label="中文 / EN")
+        self.btn_lang.connect("clicked", lambda _b: self._toggle_lang())
+        hb.pack_end(self.btn_lang)
+
+        self.btn_delete = Gtk.Button(label=self._tr("delete_sel"))
+        self.btn_delete.connect("clicked", lambda _b: self._on_delete_selected())
+        hb.pack_end(self.btn_delete)
 
         self.btn_stop_all = Gtk.Button(label=self._tr("stop_all"))
         self.btn_stop_all.add_css_class("destructive-action")
         self.btn_stop_all.connect("clicked", lambda _b: self._on_stop_all())
         hb.pack_end(self.btn_stop_all)
 
-        self.btn_wire = Gtk.ToggleButton(label=self._tr("wire_mode"))
-        self.btn_wire.connect("toggled", self._on_wire_toggled)
-        hb.pack_end(self.btn_wire)
+        self.btn_start_all = Gtk.Button(label=self._tr("start_all"))
+        self.btn_start_all.add_css_class("suggested-action")
+        self.btn_start_all.connect("clicked", lambda _b: self._on_start_all())
+        hb.pack_end(self.btn_start_all)
 
-        self.btn_delete = Gtk.Button(label=self._tr("delete_sel"))
-        self.btn_delete.connect("clicked", lambda _b: self._on_delete_selected())
-        hb.pack_end(self.btn_delete)
-
-        self.btn_init_assets = Gtk.Button(label=self._tr("init_assets"))
-        self.btn_init_assets.connect("clicked", lambda _b: self._on_init_assets())
-        hb.pack_end(self.btn_init_assets)
-
-        self.btn_lang = Gtk.Button(label="中文 / EN")
-        self.btn_lang.connect("clicked", lambda _b: self._toggle_lang())
-        hb.pack_end(self.btn_lang)
-
-        # Outer vertical split: main workspace + console notebook
-        outer_vpaned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
-        outer_vpaned.set_position(560)
-        self.set_child(outer_vpaned)
-
-        # Top horizontal split: left palette/lists + center canvas
+        # Workspace: compact left device palette + full canvas
         main_hpaned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        main_hpaned.set_position(270)
-        outer_vpaned.set_start_child(main_hpaned)
+        main_hpaned.set_position(228)
+        self.set_child(main_hpaned)
 
-        # Left sidebar
         sidebar_scroll = Gtk.ScrolledWindow()
         sidebar_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        sidebar_box.set_margin_top(8)
+        sidebar_scroll.set_size_request(210, -1)
+
+        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sidebar_box.set_margin_top(6)
         sidebar_box.set_margin_bottom(8)
-        sidebar_box.set_margin_start(8)
-        sidebar_box.set_margin_end(8)
+        sidebar_box.set_margin_start(6)
+        sidebar_box.set_margin_end(6)
         sidebar_scroll.set_child(sidebar_box)
         main_hpaned.set_start_child(sidebar_scroll)
 
-        lbl_pal = Gtk.Label(label=self._tr("devices_palette"), xalign=0.0)
-        lbl_pal.add_css_class("heading")
-        sidebar_box.append(lbl_pal)
+        # Connection tools row (Pointer + Copper cable, like original eNSP)
+        self._lbl_conn = Gtk.Label(label=self._tr("connections"), xalign=0.0)
+        self._lbl_conn.add_css_class("heading")
+        sidebar_box.append(self._lbl_conn)
 
+        tools_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
+        self.btn_tool_select = self._make_tool_tile("input-mouse-symbolic", self._tr("tool_pointer"))
+        self.btn_tool_select.set_active(True)
+        self.btn_tool_select.connect("toggled", lambda b: self._on_tool_select(b))
+
+        self.btn_tool_cable = self._make_tool_tile("network-wired-symbolic", self._tr("tool_copper"))
+        self.btn_tool_cable.connect("toggled", lambda b: self._on_tool_cable(b))
+
+        tools_row.append(self.btn_tool_select)
+        tools_row.append(self.btn_tool_cable)
+        sidebar_box.append(tools_row)
+        sidebar_box.append(Gtk.Separator())
+
+        # Compact square device tiles grouped by category
+        self._group_expanders: list[tuple[str, Gtk.Expander]] = []
         for grp_key, model_names in PALETTE_GROUPS:
             exp = Gtk.Expander(label=self._tr(grp_key))
-            exp.set_expanded(grp_key in ("routers", "switches", "hosts"))
-            flow = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            exp.set_expanded(True)
+            self._group_expanders.append((grp_key, exp))
+
+            flow = Gtk.FlowBox()
+            flow.set_selection_mode(Gtk.SelectionMode.NONE)
+            flow.set_homogeneous(True)
+            flow.set_max_children_per_line(3)
+            flow.set_min_children_per_line(2)
+            flow.set_column_spacing(4)
+            flow.set_row_spacing(4)
+
             for m_name in model_names:
-                btn = Gtk.Button(label=f"+ {m_name}")
-                btn.connect("clicked", lambda _b, mn=m_name: self._add_node_from_palette(mn))
-                flow.append(btn)
+                tile = self._make_device_tile(m_name)
+                flow.insert(tile, -1)
+
             exp.set_child(flow)
             sidebar_box.append(exp)
 
-        sidebar_box.append(Gtk.Separator())
-        lbl_nodes = Gtk.Label(label=self._tr("topology_nodes"), xalign=0.0)
-        lbl_nodes.add_css_class("heading")
-        sidebar_box.append(lbl_nodes)
-
-        self.nodes_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        sidebar_box.append(self.nodes_list_box)
-
-        sidebar_box.append(Gtk.Separator())
-        lbl_links = Gtk.Label(label=self._tr("links"), xalign=0.0)
-        lbl_links.add_css_class("heading")
-        sidebar_box.append(lbl_links)
-
-        self.links_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        sidebar_box.append(self.links_list_box)
-
-        # Center canvas + status bar
+        # Full-height canvas + bottom status bar
         canvas_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.canvas = Gtk.DrawingArea()
         self.canvas.set_hexpand(True)
         self.canvas.set_vexpand(True)
+        self.canvas.set_focusable(True)
         self.canvas.set_draw_func(self._draw_canvas)
         self._install_canvas_gestures()
         canvas_wrap.append(self.canvas)
 
         self.status_label = Gtk.Label(xalign=0.0)
+        self.status_label.set_ellipsize(Pango.EllipsizeMode.END)
         self.status_label.set_margin_start(8)
         self.status_label.set_margin_end(8)
         self.status_label.set_margin_top(4)
@@ -273,31 +340,95 @@ class EnspWindow(Gtk.ApplicationWindow):
         canvas_wrap.append(self.status_label)
         main_hpaned.set_end_child(canvas_wrap)
 
-        # Bottom VTE console notebook
-        self.console_book = Gtk.Notebook()
-        self.console_book.set_scrollable(True)
-        placeholder = Gtk.Label(label=self._tr("no_console"))
-        self.console_book.append_page(placeholder, Gtk.Label(label=self._tr("console_tabs")))
-        outer_vpaned.set_end_child(self.console_book)
+        key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.connect("key-pressed", self._on_window_key_pressed)
+        self.add_controller(key_ctrl)
 
-    def _build_examples_popover(self) -> None:
+    def _make_tool_tile(self, icon_name: str, label_text: str) -> Gtk.ToggleButton:
+        btn = Gtk.ToggleButton()
+        btn.add_css_class("tool-tile")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        img = Gtk.Image.new_from_icon_name(icon_name)
+        img.set_pixel_size(22)
+        lbl = Gtk.Label(label=label_text)
+        lbl.add_css_class("device-tile-label")
+        box.append(img)
+        box.append(lbl)
+        btn.set_child(box)
+        btn._tile_label = lbl  # type: ignore[attr-defined]
+        return btn
+
+    def _make_device_tile(self, model_name: str) -> Gtk.Button:
+        m = DEVICE_MODELS[model_name]
+        btn = Gtk.Button()
+        btn.add_css_class("device-tile")
+        btn.set_tooltip_text(m.description)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+
+        img = self.icons.make_image(m.icon_file, size=30)
+
+        lbl = Gtk.Label(label=model_name)
+        lbl.add_css_class("device-tile-label")
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl.set_max_width_chars(8)
+        box.append(img)
+        box.append(lbl)
+        btn.set_child(box)
+        btn.connect("clicked", lambda _b, mn=model_name: self._add_node_from_palette(mn))
+        return btn
+
+    def _build_tools_popover(self) -> None:
         pop = Gtk.Popover()
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.set_margin_top(6)
         box.set_margin_bottom(6)
         box.set_margin_start(6)
         box.set_margin_end(6)
+
+        self._btn_reset_view = Gtk.Button(label=self._tr("zoom_reset"))
+        self._btn_reset_view.add_css_class("flat")
+        self._btn_reset_view.connect("clicked", lambda _b, pp=pop: (pp.popdown(), self._reset_view()))
+        box.append(self._btn_reset_view)
+
+        self.btn_init_assets = Gtk.Button(label=self._tr("init_assets"))
+        self.btn_init_assets.add_css_class("flat")
+        self.btn_init_assets.set_tooltip_text(self._tr("init_assets_tip"))
+        self.btn_init_assets.connect("clicked", lambda _b, pp=pop: (pp.popdown(), self._on_init_assets()))
+        box.append(self.btn_init_assets)
+
+        pop.set_child(box)
+        self.btn_more.set_popover(pop)
+
+    def _build_examples_popover(self) -> None:
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        box.set_margin_top(6)
+        box.set_margin_bottom(6)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+
         if EXAMPLES_DIR.exists():
-            topos = sorted(EXAMPLES_DIR.rglob("*.topo"))[:20]
+            topos = sorted(EXAMPLES_DIR.rglob("*.topo"))
             for tp in topos:
-                btn = Gtk.Button(label=tp.stem)
+                rel = tp.relative_to(EXAMPLES_DIR)
+                title = f"{rel.parent.name} / {tp.stem}" if rel.parent != Path(".") and rel.parent.name != tp.stem else tp.stem
+                btn = Gtk.Button()
+                btn.add_css_class("flat")
+                btn.set_tooltip_text(str(rel))
+                lbl = Gtk.Label(label=title, xalign=0.0)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                btn.set_child(lbl)
                 btn.connect("clicked", lambda _b, p=tp, pp=pop: (pp.popdown(), self._load_path(p)))
                 box.append(btn)
+
         if not box.get_first_child():
             box.append(Gtk.Label(label=self._tr("assets_missing")))
+
         scroll = Gtk.ScrolledWindow()
-        scroll.set_min_content_width(240)
-        scroll.set_min_content_height(260)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_width(360)
+        scroll.set_max_content_height(440)
+        scroll.set_propagate_natural_height(True)
         scroll.set_child(box)
         pop.set_child(scroll)
         self.btn_examples.set_popover(pop)
@@ -314,9 +445,67 @@ class EnspWindow(Gtk.ApplicationWindow):
         drag.connect("drag-end", self._on_drag_end)
         self.canvas.add_controller(drag)
 
+        motion = Gtk.EventControllerMotion.new()
+        motion.connect("motion", self._on_canvas_motion)
+        self.canvas.add_controller(motion)
+
         scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
         scroll.connect("scroll", self._on_canvas_scroll)
         self.canvas.add_controller(scroll)
+
+    def _on_tool_select(self, btn: Gtk.ToggleButton) -> None:
+        if self._tool_updating:
+            return
+        self._tool_updating = True
+        try:
+            if btn.get_active():
+                self.btn_tool_cable.set_active(False)
+                self._set_cable_mode(False)
+            elif not self.btn_tool_cable.get_active():
+                btn.set_active(True)
+        finally:
+            self._tool_updating = False
+
+    def _on_tool_cable(self, btn: Gtk.ToggleButton) -> None:
+        if self._tool_updating:
+            return
+        self._tool_updating = True
+        try:
+            if btn.get_active():
+                self.btn_tool_select.set_active(False)
+                self._set_cable_mode(True)
+            else:
+                self.btn_tool_select.set_active(True)
+                self._set_cable_mode(False)
+        finally:
+            self._tool_updating = False
+
+    def _set_cable_mode(self, active: bool) -> None:
+        self.cable_active = active
+        self._wire_src = None
+        self.canvas.set_cursor_from_name("crosshair" if active else "default")
+        self._tool_updating = True
+        try:
+            self.btn_tool_cable.set_active(active)
+            self.btn_tool_select.set_active(not active)
+        finally:
+            self._tool_updating = False
+        self._refresh_all()
+
+    def _on_window_key_pressed(self, _ctrl, keyval: int, _keycode: int, _state: Gdk.ModifierType) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            if self._wire_src is not None:
+                self._wire_src = None
+                self._refresh_all()
+                return True
+            if self.cable_active:
+                self._set_cable_mode(False)
+                return True
+        elif keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
+            if self.selected_node_id or self.selected_link_id:
+                self._on_delete_selected()
+                return True
+        return False
 
     def _screen_to_world(self, sx: float, sy: float) -> tuple[float, float]:
         return (sx - self.pan_x) / self.zoom, (sy - self.pan_y) / self.zoom
@@ -327,31 +516,265 @@ class EnspWindow(Gtk.ApplicationWindow):
                 return n
         return None
 
+    def _hit_link(self, wx: float, wy: float) -> LinkConfig | None:
+        node_map = {n.id: n for n in self.topo.nodes}
+        for link in reversed(self.topo.links):
+            na = node_map.get(link.a_node)
+            nb = node_map.get(link.b_node)
+            if not na or not nb:
+                continue
+            vx, vy = nb.x - na.x, nb.y - na.y
+            seg_len2 = vx * vx + vy * vy
+            if seg_len2 < 1.0:
+                continue
+            t = max(0.0, min(1.0, ((wx - na.x) * vx + (wy - na.y) * vy) / seg_len2))
+            px = na.x + t * vx
+            py = na.y + t * vy
+            if math.hypot(wx - px, wy - py) <= 9.0:
+                return link
+        return None
+
+    def _on_canvas_motion(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
+        if self._wire_src is None:
+            return
+        self._hover_wx, self._hover_wy = self._screen_to_world(x, y)
+        self.canvas.queue_draw()
+
     def _on_canvas_pressed(self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
+        self.canvas.grab_focus()
         wx, wy = self._screen_to_world(x, y)
-        hit = self._hit_node(wx, wy)
+        self._hover_wx, self._hover_wy = wx, wy
+        hit_node = self._hit_node(wx, wy)
         btn = gesture.get_current_button()
 
-        if self.wire_mode and btn == 1:
-            if hit is None:
-                self.wire_src_node_id = None
-            elif self.wire_src_node_id is None:
-                self.wire_src_node_id = hit.id
-                self._set_status(f"Wire source: {hit.name} -> click destination node")
-            elif self.wire_src_node_id != hit.id:
-                src_id = self.wire_src_node_id
-                self.wire_src_node_id = None
-                self._prompt_wire_dialog(src_id, hit.id)
+        if self.cable_active:
+            if btn == 3:
+                if self._wire_src is not None:
+                    self._wire_src = None
+                    self._refresh_all()
+                else:
+                    self._set_cable_mode(False)
+                return
+            if btn == 1:
+                if hit_node is None:
+                    return
+                if self._wire_src is None:
+                    self._pick_port_popover(
+                        hit_node,
+                        x,
+                        y,
+                        lambda iface, nid=hit_node.id: self._begin_wire_from(nid, iface),
+                    )
+                elif self._wire_src[0] != hit_node.id:
+                    src_id, src_if = self._wire_src
+                    self._pick_port_popover(
+                        hit_node,
+                        x,
+                        y,
+                        lambda dst_if, sid=src_id, sif=src_if, did=hit_node.id: self._finish_wire(sid, sif, did, dst_if),
+                    )
+                return
+
+        if btn == 3:
+            if hit_node is not None:
+                self.selected_node_id = hit_node.id
+                self.selected_link_id = None
+                self.canvas.queue_draw()
+                self._show_node_context_menu(hit_node, x, y)
+                return
+            hit_link = self._hit_link(wx, wy)
+            if hit_link is not None:
+                self.selected_link_id = hit_link.id
+                self.selected_node_id = None
+                self.canvas.queue_draw()
+                self._show_link_context_menu(hit_link, x, y)
+                return
+            self.selected_node_id = None
+            self.selected_link_id = None
             self.canvas.queue_draw()
             return
 
-        self.selected_node_id = hit.id if hit else None
-        if hit and n_press == 2 and btn == 1:
-            self._open_console_for(hit.id)
+        if hit_node is not None:
+            self.selected_node_id = hit_node.id
+            self.selected_link_id = None
+            if n_press == 2 and btn == 1:
+                self._open_console_for(hit_node.id)
+        else:
+            hit_link = self._hit_link(wx, wy)
+            self.selected_node_id = None
+            self.selected_link_id = hit_link.id if hit_link else None
         self.canvas.queue_draw()
 
+    def _begin_wire_from(self, node_id: str, if_name: str) -> None:
+        self._set_cable_mode(True)
+        self._wire_src = (node_id, if_name)
+        node = self.topo.resolve_node(node_id)
+        self._hover_wx, self._hover_wy = node.x, node.y
+        self._refresh_all()
+
+    def _finish_wire(self, src_id: str, src_if: str, dst_id: str, dst_if: str) -> None:
+        self.topo.add_link(src_id, src_if, dst_id, dst_if)
+        self.manager.sync_links()
+        self._wire_src = None
+        self._refresh_all()
+
+    def _popup_menu_at(self, pop: Gtk.Popover, x: float, y: float) -> None:
+        pop.set_parent(self.canvas)
+        rect = Gdk.Rectangle()
+        rect.x = int(x)
+        rect.y = int(y)
+        rect.width = 1
+        rect.height = 1
+        pop.set_pointing_to(rect)
+
+        def _cleanup(p: Gtk.Popover) -> None:
+            def _do() -> bool:
+                if p.get_parent() is not None:
+                    p.unparent()
+                return False
+
+            GLib.idle_add(_do)
+
+        pop.connect("closed", _cleanup)
+        pop.popup()
+
+    def _pick_port_popover(self, node: NodeConfig, x: float, y: float, on_picked) -> None:
+        used = self.topo.used_interfaces(node.id)
+        all_ifaces = [i.name for i in node.model_def().interfaces]
+        free = [i for i in all_ifaces if i not in used]
+        if not free:
+            self._set_status(f"{node.name}: no free interfaces available.")
+            return
+
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+
+        hdr = Gtk.Label(label=f"{node.name} — {self._tr('choose_iface')}", xalign=0.0)
+        hdr.add_css_class("menu-header")
+        box.append(hdr)
+
+        for if_name in all_ifaces:
+            btn = Gtk.Button()
+            btn.add_css_class("flat")
+            in_use = if_name in used
+            lbl = Gtk.Label(label=f"{if_name} (used)" if in_use else if_name, xalign=0.0)
+            btn.set_child(lbl)
+            btn.set_sensitive(not in_use)
+            if not in_use:
+                btn.connect("clicked", lambda _b, name=if_name, pp=pop: (pp.popdown(), on_picked(name)))
+            box.append(btn)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_width(180)
+        scroll.set_max_content_height(320)
+        scroll.set_propagate_natural_height(True)
+        scroll.set_child(box)
+        pop.set_child(scroll)
+        self._popup_menu_at(pop, x, y)
+
+    def _show_node_context_menu(self, node: NodeConfig, x: float, y: float) -> None:
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+
+        st = self.manager.node_state(node.id)
+        st_key = {
+            "running": "status_running",
+            "booting": "status_booting",
+            "error": "status_error",
+        }.get(st, "status_stopped")
+        hdr = Gtk.Label(label=f"{node.name} ({node.model}) · {self._tr(st_key)}", xalign=0.0)
+        hdr.add_css_class("menu-header")
+        box.append(hdr)
+        box.append(Gtk.Separator())
+
+        def _add_item(label_txt: str, cb) -> Gtk.Button:
+            btn = Gtk.Button()
+            btn.add_css_class("flat")
+            btn.set_child(Gtk.Label(label=label_txt, xalign=0.0))
+            btn.connect("clicked", lambda _b, pp=pop: (pp.popdown(), cb()))
+            box.append(btn)
+            return btn
+
+        _add_item(self._tr("open_console"), lambda nid=node.id: self._open_console_for(nid))
+        if st in ("running", "booting"):
+            _add_item(self._tr("stop_node"), lambda nid=node.id: self._stop_node(nid))
+        else:
+            _add_item(self._tr("start_node"), lambda nid=node.id: self._start_node(nid))
+
+        _add_item(
+            self._tr("wire_from"),
+            lambda n=node, px=x, py=y: self._pick_port_popover(
+                n, px, py, lambda iface, nid=n.id: self._begin_wire_from(nid, iface)
+            ),
+        )
+        box.append(Gtk.Separator())
+        b_del = _add_item(self._tr("delete_node"), lambda nid=node.id: self._delete_node(nid))
+        b_del.add_css_class("destructive-action")
+
+        pop.set_child(box)
+        self._popup_menu_at(pop, x, y)
+
+    def _show_link_context_menu(self, link: LinkConfig, x: float, y: float) -> None:
+        nmap = {n.id: n for n in self.topo.nodes}
+        na = nmap.get(link.a_node)
+        nb = nmap.get(link.b_node)
+        if not na or not nb:
+            return
+
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+
+        hdr = Gtk.Label(label=f"{na.name}:{link.a_if} ↔ {nb.name}:{link.b_if}", xalign=0.0)
+        hdr.add_css_class("menu-header")
+        box.append(hdr)
+        box.append(Gtk.Separator())
+
+        capturing = link.id in self._capturing_links
+        b_cap = Gtk.Button()
+        b_cap.add_css_class("flat")
+        b_cap.set_child(Gtk.Label(label=self._tr("capture_stop" if capturing else "capture_start"), xalign=0.0))
+        b_cap.connect("clicked", lambda _b, l=link, na_=na, pp=pop: (pp.popdown(), self._toggle_link_capture(l, na_)))
+        box.append(b_cap)
+
+        b_del = Gtk.Button()
+        b_del.add_css_class("flat")
+        b_del.add_css_class("destructive-action")
+        b_del.set_child(Gtk.Label(label=self._tr("delete_link"), xalign=0.0))
+        b_del.connect("clicked", lambda _b, lid=link.id, pp=pop: (pp.popdown(), self._delete_link(lid)))
+        box.append(b_del)
+
+        pop.set_child(box)
+        self._popup_menu_at(pop, x, y)
+
+    def _toggle_link_capture(self, link: LinkConfig, na: NodeConfig) -> None:
+        if link.id in self._capturing_links:
+            self.manager.fabric.stop_capture(link.a_node, link.a_if)
+            self._capturing_links.discard(link.id)
+            self._refresh_all()
+            return
+        cap_dir = self.lab_dir / "captures"
+        cap_dir.mkdir(parents=True, exist_ok=True)
+        out = cap_dir / f"{na.name}_{link.a_if.replace('/', '_')}.pcap"
+        path = self.manager.fabric.start_capture(link.a_node, link.a_if, out)
+        self._capturing_links.add(link.id)
+        self._refresh_all()
+        self._set_status(f"Capturing -> {path}")
+
     def _on_drag_begin(self, _g: Gtk.GestureDrag, x: float, y: float) -> None:
-        if self.wire_mode:
+        if self.cable_active:
             return
         wx, wy = self._screen_to_world(x, y)
         hit = self._hit_node(wx, wy)
@@ -365,7 +788,7 @@ class EnspWindow(Gtk.ApplicationWindow):
             self._drag_start_y = self.pan_y
 
     def _on_drag_update(self, _g: Gtk.GestureDrag, dx: float, dy: float) -> None:
-        if self.wire_mode:
+        if self.cable_active:
             return
         if self._drag_node_id:
             try:
@@ -387,6 +810,12 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.zoom = max(0.4, min(2.2, self.zoom * factor))
         self.canvas.queue_draw()
         return True
+
+    def _reset_view(self) -> None:
+        self.zoom = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.canvas.queue_draw()
 
     def _draw_canvas(self, _area, cr, width: int, height: int) -> None:
         cr.set_source_rgb(0.08, 0.11, 0.16)
@@ -418,12 +847,17 @@ class EnspWindow(Gtk.ApplicationWindow):
             nb = node_map.get(link.b_node)
             if not na or not nb:
                 continue
+            is_sel = link.id == self.selected_link_id
             up = (
                 self.manager.node_state(na.id) == "running"
                 and self.manager.node_state(nb.id) == "running"
             )
-            cr.set_source_rgb(0.2, 0.85, 0.45) if up else cr.set_source_rgb(0.55, 0.62, 0.72)
-            cr.set_line_width(2.4)
+            if is_sel:
+                cr.set_source_rgb(0.22, 0.74, 0.97)
+                cr.set_line_width(3.4)
+            else:
+                cr.set_source_rgb(0.2, 0.85, 0.45) if up else cr.set_source_rgb(0.55, 0.62, 0.72)
+                cr.set_line_width(2.4)
             cr.move_to(na.x, na.y)
             cr.line_to(nb.x, nb.y)
             cr.stroke()
@@ -440,6 +874,26 @@ class EnspWindow(Gtk.ApplicationWindow):
             cr.move_to(lx2 + 4, ly2 - 4)
             cr.show_text(link.b_if)
 
+            if link.id in self._capturing_links:
+                mx = (na.x + nb.x) / 2
+                my = (na.y + nb.y) / 2
+                cr.set_source_rgb(0.98, 0.75, 0.14)
+                cr.arc(mx, my, 4.5, 0, math.tau)
+                cr.fill()
+
+        # Rubber-band cable preview
+        if self._wire_src is not None:
+            src_node = node_map.get(self._wire_src[0])
+            if src_node is not None:
+                cr.save()
+                cr.set_source_rgb(0.22, 0.74, 0.97)
+                cr.set_line_width(2.2)
+                cr.set_dash([6.0, 4.0], 0)
+                cr.move_to(src_node.x, src_node.y)
+                cr.line_to(self._hover_wx, self._hover_wy)
+                cr.stroke()
+                cr.restore()
+
         # Draw text notes
         cr.set_font_size(11.5)
         for note in self.topo.notes:
@@ -449,10 +903,11 @@ class EnspWindow(Gtk.ApplicationWindow):
                 cr.show_text(line)
 
         # Draw nodes
+        wire_src_id = self._wire_src[0] if self._wire_src else None
         for node in self.topo.nodes:
             m = node.model_def()
             st = self.manager.node_state(node.id)
-            is_sel = node.id == self.selected_node_id or node.id == self.wire_src_node_id
+            is_sel = node.id == self.selected_node_id or node.id == wire_src_id
 
             if is_sel:
                 cr.set_source_rgba(0.22, 0.74, 0.97, 0.25)
@@ -493,51 +948,18 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.status_label.set_text(msg)
 
     def _refresh_all(self) -> None:
-        self._refresh_sidebar()
         self.canvas.queue_draw()
+        if self._wire_src is not None:
+            src_node = self.topo.resolve_node(self._wire_src[0])
+            self._set_status(
+                self._tr("hint_wire_pick_dst").format(node=src_node.name, iface=self._wire_src[1])
+            )
+            return
+        if self.cable_active:
+            self._set_status(self._tr("hint_wire_pick_src"))
+            return
         ready_txt = self._tr("assets_ready") if assets_ready() else self._tr("assets_missing")
-        self._set_status(f"{self.topo.name} | {ready_txt}")
-
-    def _refresh_sidebar(self) -> None:
-        for box in (self.nodes_list_box, self.links_list_box):
-            while child := box.get_first_child():
-                box.remove(child)
-
-        for n in self.topo.nodes:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            st = self.manager.node_state(n.id)
-            lbl = Gtk.Label(label=f"{n.name} ({n.model}) [{st}]", xalign=0.0)
-            lbl.set_hexpand(True)
-            row.append(lbl)
-
-            if st in ("running", "booting"):
-                b_stop = Gtk.Button(label="■")
-                b_stop.connect("clicked", lambda _b, nid=n.id: self._stop_node(nid))
-                row.append(b_stop)
-            else:
-                b_start = Gtk.Button(label="▶")
-                b_start.connect("clicked", lambda _b, nid=n.id: self._start_node(nid))
-                row.append(b_start)
-
-            b_con = Gtk.Button(label="CLI")
-            b_con.connect("clicked", lambda _b, nid=n.id: self._open_console_for(nid))
-            row.append(b_con)
-            self.nodes_list_box.append(row)
-
-        nmap = {n.id: n for n in self.topo.nodes}
-        for l in self.topo.links:
-            na = nmap.get(l.a_node)
-            nb = nmap.get(l.b_node)
-            if not na or not nb:
-                continue
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            lbl = Gtk.Label(label=f"{na.name}:{l.a_if} ↔ {nb.name}:{l.b_if}", xalign=0.0)
-            lbl.set_hexpand(True)
-            row.append(lbl)
-            b_del = Gtk.Button(label="×")
-            b_del.connect("clicked", lambda _b, lid=l.id: (self.topo.remove_link(lid), self._refresh_all()))
-            row.append(b_del)
-            self.links_list_box.append(row)
+        self._set_status(f"{self.topo.name} | {ready_txt} | {self._tr('hint_default')}")
 
     def _on_node_state_bg(self, _node_id: str, _state: str) -> None:
         GLib.idle_add(self._refresh_all)
@@ -548,62 +970,8 @@ class EnspWindow(Gtk.ApplicationWindow):
         y = 120.0 + (idx // 4) * 140.0
         node = self.topo.add_node(model_name, x=x, y=y)
         self.selected_node_id = node.id
+        self.selected_link_id = None
         self._refresh_all()
-
-    def _on_wire_toggled(self, btn: Gtk.ToggleButton) -> None:
-        self.wire_mode = btn.get_active()
-        self.wire_src_node_id = None
-        if self.wire_mode:
-            self._set_status("Wire mode: click source node, then target node.")
-        else:
-            self._refresh_all()
-
-    def _prompt_wire_dialog(self, src_id: str, dst_id: str) -> None:
-        na = self.topo.resolve_node(src_id)
-        nb = self.topo.resolve_node(dst_id)
-        used_a = self.topo.used_interfaces(na.id)
-        used_b = self.topo.used_interfaces(nb.id)
-        free_a = [i.name for i in na.model_def().interfaces if i.name not in used_a]
-        free_b = [i.name for i in nb.model_def().interfaces if i.name not in used_b]
-        if not free_a or not free_b:
-            self._set_status("No free interfaces available.")
-            return
-
-        dlg = Gtk.Window(title=self._tr("choose_iface"), transient_for=self, modal=True)
-        dlg.set_default_size(360, 180)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        box.set_margin_top(12)
-        box.set_margin_bottom(12)
-        box.set_margin_start(12)
-        box.set_margin_end(12)
-        dlg.set_child(box)
-
-        dd_a = Gtk.DropDown.new_from_strings(free_a)
-        dd_b = Gtk.DropDown.new_from_strings(free_b)
-        box.append(Gtk.Label(label=f"{na.name}:", xalign=0.0))
-        box.append(dd_a)
-        box.append(Gtk.Label(label=f"{nb.name}:", xalign=0.0))
-        box.append(dd_b)
-
-        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
-        b_cancel = Gtk.Button(label=self._tr("cancel"))
-        b_ok = Gtk.Button(label=self._tr("connect"))
-        b_ok.add_css_class("suggested-action")
-        b_cancel.connect("clicked", lambda _b: dlg.close())
-
-        def _do_connect(_b):
-            ia = free_a[dd_a.get_selected()]
-            ib = free_b[dd_b.get_selected()]
-            self.topo.add_link(na.id, ia, nb.id, ib)
-            self.manager.sync_links()
-            dlg.close()
-            self._refresh_all()
-
-        b_ok.connect("clicked", _do_connect)
-        btns.append(b_cancel)
-        btns.append(b_ok)
-        box.append(btns)
-        dlg.present()
 
     def _start_node(self, node_id: str) -> None:
         try:
@@ -613,7 +981,30 @@ class EnspWindow(Gtk.ApplicationWindow):
         self._refresh_all()
 
     def _stop_node(self, node_id: str) -> None:
+        self._close_console_window(node_id)
         self.manager.stop_node(node_id)
+        self._refresh_all()
+
+    def _delete_node(self, node_id: str) -> None:
+        self._close_console_window(node_id)
+        self.manager.stop_node(node_id)
+        self.topo.remove_node(node_id)
+        if self.selected_node_id == node_id:
+            self.selected_node_id = None
+        if self._wire_src and self._wire_src[0] == node_id:
+            self._wire_src = None
+        self._refresh_all()
+
+    def _delete_link(self, link_id: str) -> None:
+        if link_id in self._capturing_links:
+            for l in self.topo.links:
+                if l.id == link_id:
+                    self.manager.fabric.stop_capture(l.a_node, l.a_if)
+                    break
+            self._capturing_links.discard(link_id)
+        self.topo.remove_link(link_id)
+        if self.selected_link_id == link_id:
+            self.selected_link_id = None
         self._refresh_all()
 
     def _on_start_all(self) -> None:
@@ -624,15 +1015,24 @@ class EnspWindow(Gtk.ApplicationWindow):
         self._refresh_all()
 
     def _on_stop_all(self) -> None:
+        self._close_all_consoles()
         self.manager.stop_all()
         self._refresh_all()
 
     def _on_delete_selected(self) -> None:
         if self.selected_node_id:
-            self.manager.stop_node(self.selected_node_id)
-            self.topo.remove_node(self.selected_node_id)
-            self.selected_node_id = None
-            self._refresh_all()
+            self._delete_node(self.selected_node_id)
+        elif self.selected_link_id:
+            self._delete_link(self.selected_link_id)
+
+    def _close_console_window(self, node_id: str) -> None:
+        win = self._console_windows.pop(node_id, None)
+        if win is not None:
+            win.close()
+
+    def _close_all_consoles(self) -> None:
+        for nid in list(self._console_windows):
+            self._close_console_window(nid)
 
     def _open_console_for(self, node_id: str) -> None:
         node = self.topo.resolve_node(node_id)
@@ -644,51 +1044,46 @@ class EnspWindow(Gtk.ApplicationWindow):
             self._set_status(f"{node.name} has no console.")
             return
 
-        # Remove placeholder page if present
-        if self.console_book.get_n_pages() == 1 and not self._console_tabs:
-            self.console_book.remove_page(0)
-
-        existing = self._console_tabs.get(node_id)
+        existing = self._console_windows.get(node_id)
         if existing is not None:
-            idx = self.console_book.page_num(existing)
-            if idx >= 0:
-                self.console_book.set_current_page(idx)
-                return
+            existing.present()
+            existing.console.term.grab_focus()
+            return
 
-        tab = ConsoleTab(node_id, node.name, port)
-        self._console_tabs[node_id] = tab
+        win = ConsoleWindow(self, node_id, node.name, node.model, port)
+        self._console_windows[node_id] = win
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        hdr.append(Gtk.Label(label=node.name))
-        b_x = Gtk.Button(label="×")
-        b_x.add_css_class("flat")
+        def _on_close(_w):
+            self._console_windows.pop(node_id, None)
+            return False
 
-        def _close(_b):
-            idx = self.console_book.page_num(tab)
-            if idx >= 0:
-                self.console_book.remove_page(idx)
-            self._console_tabs.pop(node_id, None)
-
-        b_x.connect("clicked", _close)
-        hdr.append(b_x)
-
-        page_idx = self.console_book.append_page(tab, hdr)
-        self.console_book.set_current_page(page_idx)
+        win.connect("close-request", _on_close)
+        win.present()
+        win.console.term.grab_focus()
 
     def _on_new_lab(self) -> None:
+        self._close_all_consoles()
         self.manager.stop_all()
         self.topo = Topology(name=f"lab_{len(self.topo.nodes) + 1}")
         self.topo_path = None
         self.lab_dir = PROJECTS_DIR / self.topo.name
         self.manager = LabManager(self.topo, lab_dir=self.lab_dir, on_node_state=self._on_node_state_bg)
+        self.selected_node_id = None
+        self.selected_link_id = None
+        self._wire_src = None
         self._refresh_all()
 
     def _load_path(self, path: Path) -> None:
+        self._close_all_consoles()
         self.manager.stop_all()
         self.topo = Topology.load(path)
         self.topo_path = path if path.suffix.lower() != ".topo" else None
         self.lab_dir = PROJECTS_DIR / self.topo.name
         self.manager = LabManager(self.topo, lab_dir=self.lab_dir, on_node_state=self._on_node_state_bg)
+        self.selected_node_id = None
+        self.selected_link_id = None
+        self._wire_src = None
+        self._reset_view()
         self._refresh_all()
 
     def _on_open_dialog(self) -> None:
@@ -755,9 +1150,15 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.btn_examples.set_label(self._tr("examples"))
         self.btn_start_all.set_label(self._tr("start_all"))
         self.btn_stop_all.set_label(self._tr("stop_all"))
-        self.btn_wire.set_label(self._tr("wire_mode"))
         self.btn_delete.set_label(self._tr("delete_sel"))
+        self._btn_reset_view.set_label(self._tr("zoom_reset"))
         self.btn_init_assets.set_label(self._tr("init_assets"))
+        self.btn_init_assets.set_tooltip_text(self._tr("init_assets_tip"))
+        self._lbl_conn.set_label(self._tr("connections"))
+        self.btn_tool_select._tile_label.set_label(self._tr("tool_pointer"))  # type: ignore[attr-defined]
+        self.btn_tool_cable._tile_label.set_label(self._tr("tool_copper"))  # type: ignore[attr-defined]
+        for grp_key, exp in self._group_expanders:
+            exp.set_label(self._tr(grp_key))
         self._refresh_all()
 
 
@@ -770,7 +1171,13 @@ class EnspApp(Gtk.Application):
     def do_activate(self) -> None:
         if self.win is None:
             self.win = EnspWindow(self, initial_file=self.initial_file)
-            self.win.connect("close-request", lambda _w: (self.win.manager.stop_all(), False)[1])
+
+            def _on_close_req(_w):
+                self.win._close_all_consoles()
+                self.win.manager.stop_all()
+                return False
+
+            self.win.connect("close-request", _on_close_req)
         self.win.present()
 
 

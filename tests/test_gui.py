@@ -4,26 +4,73 @@ import unittest
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk  # noqa: E402
+gi.require_version("Vte", "3.91")
+from gi.repository import Gtk, Vte  # noqa: E402
 
-from ensp_linux.gui import EnspApp, EnspWindow
+from ensp_linux.gui import ConsoleWindow, EnspApp, EnspWindow
 
 
 class TestGui(unittest.TestCase):
+    _shared_app: EnspApp | None = None
+
+    @classmethod
+    def _get_app(cls) -> EnspApp:
+        if cls._shared_app is None:
+            app = EnspApp()
+            app.register()
+            cls._shared_app = app
+        return cls._shared_app
+
     def test_window_instantiation_and_node_wiring(self) -> None:
         if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
             self.skipTest("No graphical display available")
-        app = EnspApp()
-        app.register()
-        win = EnspWindow(app)
+        win = EnspWindow(self._get_app())
         try:
+            self.assertFalse(hasattr(win, "btn_wire"))
+            self.assertFalse(hasattr(win, "console_book"))
+
             win._add_node_from_palette("AR1220")
             win._add_node_from_palette("S5700")
             self.assertEqual(len(win.topo.nodes), 2)
             n1, n2 = win.topo.nodes[0], win.topo.nodes[1]
-            win.topo.add_link(n1.id, "GE0/0/0", n2.id, "GE0/0/1")
-            win._refresh_all()
+
+            win._begin_wire_from(n1.id, "Ethernet0/0/8")
+            self.assertTrue(win.cable_active)
+            win._finish_wire(n1.id, "Ethernet0/0/8", n2.id, "GE0/0/1")
+            self.assertIsNone(win._wire_src)
             self.assertEqual(len(win.topo.links), 1)
+
+            mid_x = (n1.x + n2.x) / 2
+            mid_y = (n1.y + n2.y) / 2
+            hit = win._hit_link(mid_x, mid_y)
+            self.assertIsNotNone(hit)
+            self.assertIsNone(win._hit_link(mid_x, mid_y + 80))
+
+            win._delete_link(hit.id)
+            self.assertEqual(len(win.topo.links), 0)
+            win._toggle_lang()
+            win._toggle_lang()
         finally:
+            win._close_all_consoles()
+            win.manager.stop_all()
+            win.destroy()
+
+    def test_standalone_console_window_backspace_binding(self) -> None:
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            self.skipTest("No graphical display available")
+        win = EnspWindow(self._get_app())
+        try:
+            win._add_node_from_palette("PC")
+            pc = win.topo.nodes[0]
+            win._open_console_for(pc.id)
+            self.assertIn(pc.id, win._console_windows)
+            cwin = win._console_windows[pc.id]
+            self.assertIsInstance(cwin, ConsoleWindow)
+            self.assertEqual(
+                cwin.console.term.get_property("backspace-binding"),
+                Vte.EraseBinding.ASCII_BACKSPACE,
+            )
+        finally:
+            win._close_all_consoles()
             win.manager.stop_all()
             win.destroy()

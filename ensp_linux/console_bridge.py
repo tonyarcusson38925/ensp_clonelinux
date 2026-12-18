@@ -229,7 +229,8 @@ def main() -> int:
                 data = os.read(fd, 1024)
                 if not data:
                     break
-                sock.sendall(data)
+                # VRP serial/telnet consoles treat BS (0x08) as Backspace and ignore DEL (0x7f).
+                sock.sendall(data.replace(b"\x7f", b"\x08"))
             if sock in rlist:
                 try:
                     data = sock.recv(4096)
