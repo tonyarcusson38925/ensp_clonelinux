@@ -13,7 +13,14 @@ from .net_fabric import NetFabric
 from .switch_vrp import NativeSwitchVrp
 from .topology import NodeConfig, Topology
 from .vrp_agent import QemuVrpRunner
+from .wine_firewall import WineFirewallRunner
 from .wine_switch import WineSwitchRunner, wine_available
+
+_WINE_RUNNER_SPECS = {
+    "S3700": (WineSwitchRunner, ASSETS_DIR / "wine_bins" / "LSW" / "s3700" / "eNSP_Switch.exe", "00:e0:fc:00:02:01"),
+    "S5700": (WineSwitchRunner, ASSETS_DIR / "wine_bins" / "LSW" / "s5700" / "eNSP_Switch.exe", "00:e0:fc:00:02:01"),
+    "USG5500": (WineFirewallRunner, ASSETS_DIR / "wine_bins" / "FW" / "USG5500" / "eNSP_Firewall.exe", "00:e0:fc:00:03:01"),
+}
 
 
 class LabManager:
@@ -32,12 +39,19 @@ class LabManager:
         self.fabric = NetFabric()
         self.runners: dict[str, object] = {}
         self._lock = threading.RLock()
+        self._rt_lock = threading.Lock()
+        self._stopping_all = False
 
     def _create_runner(self, node: NodeConfig):
         m = node.model_def()
         wdir = self.lab_dir / "nodes" / node.id
 
         def cb(st: str, nid: str = node.id) -> None:
+            if not self._stopping_all:
+                try:
+                    self._write_runtime_state()
+                except OSError:
+                    pass
             if self.on_node_state:
                 self.on_node_state(nid, st)
 
@@ -69,17 +83,18 @@ class LabManager:
                 or os.environ.get("ENSP_SWITCH_BACKEND")
                 or "auto"
             ).strip().lower()
-            if m.model in ("S3700", "S5700") and mode in ("auto", "wine"):
-                exe_path = ASSETS_DIR / "wine_bins" / "LSW" / m.model.lower() / "eNSP_Switch.exe"
+            spec = _WINE_RUNNER_SPECS.get(m.model)
+            if spec is not None and mode in ("auto", "wine"):
+                runner_cls, exe_path, default_mac = spec
                 if wine_available() and exe_path.exists():
-                    return WineSwitchRunner(
+                    return runner_cls(
                         node_id=node.id,
                         node_name=node.name,
                         model=m,
                         exe_path=exe_path,
                         work_dir=wdir,
                         fabric=self.fabric,
-                        mac=node.mac or "00:e0:fc:00:02:01",
+                        mac=node.mac or default_mac,
                         console_port=node.console_port,
                         on_state=cb,
                     )
@@ -138,6 +153,7 @@ class LabManager:
             self.fabric.connect(link.a_node, link.a_if, link.b_node, link.b_if)
 
     def start_node(self, node_ref: str):
+        self._stopping_all = False
         node = self.topo.resolve_node(node_ref)
         self.fabric.start()
         with self._lock:
@@ -159,6 +175,7 @@ class LabManager:
             self._write_runtime_state()
 
     def start_all(self) -> None:
+        self._stopping_all = False
         self.fabric.start()
         for node in self.topo.nodes:
             self.start_node(node.id)
@@ -166,6 +183,7 @@ class LabManager:
         self._write_runtime_state()
 
     def stop_all(self) -> None:
+        self._stopping_all = True
         with self._lock:
             for runner in self.runners.values():
                 try:
@@ -175,6 +193,7 @@ class LabManager:
             self.runners.clear()
         self.fabric.stop()
         self._clear_runtime_state()
+        self._stopping_all = False
 
     def node_state(self, node_id: str) -> str:
         r = self.runners.get(node_id)
@@ -187,8 +206,9 @@ class LabManager:
 
     def status_rows(self) -> list[dict]:
         rows = []
-        for n in self.topo.nodes:
-            r = self.runners.get(n.id)
+        runners = dict(self.runners)
+        for n in list(self.topo.nodes):
+            r = runners.get(n.id)
             rows.append(
                 {
                     "id": n.id,
@@ -205,12 +225,18 @@ class LabManager:
         return self.lab_dir / "runtime.json"
 
     def _write_runtime_state(self) -> None:
-        data = {
-            "pid": os.getpid(),
-            "lab": self.topo.name,
-            "nodes": self.status_rows(),
-        }
-        self.runtime_state_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
+        with self._rt_lock:
+            if self._stopping_all:
+                return
+            data = {
+                "pid": os.getpid(),
+                "lab": self.topo.name,
+                "nodes": self.status_rows(),
+            }
+            path = self.runtime_state_path()
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
 
     def _clear_runtime_state(self) -> None:
         p = self.runtime_state_path()

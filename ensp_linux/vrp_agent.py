@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from .console_bridge import TcpConsoleProxy
 from .models import DeviceModel, InterfaceDef
 from .net_fabric import NetFabric, PortEndpoint, alloc_free_tcp_port
 
@@ -243,6 +244,7 @@ class QemuVrpRunner:
         self.fabric = fabric
         self.mac = mac
         self.console_port = console_port or alloc_free_tcp_port()
+        self._internal_con_port = alloc_free_tcp_port()
         self.control_port = control_port or alloc_free_tcp_port()
         self.ftp_port = ftp_port or alloc_free_tcp_port()
         self.com2_port = alloc_free_tcp_port()
@@ -253,6 +255,7 @@ class QemuVrpRunner:
         self.state = "stopped"
         self.proc: subprocess.Popen | None = None
         self._ctrl_sock: socket.socket | None = None
+        self._console_proxy: TcpConsoleProxy | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._endpoints: list[tuple[InterfaceDef, PortEndpoint]] = []
@@ -304,7 +307,7 @@ class QemuVrpRunner:
         hostfwds = [
             f"hostfwd=tcp:127.0.0.1:{self.ftp_port}-:21",
             f"hostfwd=tcp:127.0.0.1:{self.control_port}-:56789",
-            f"hostfwd=tcp:127.0.0.1:{self.console_port}-:40000",
+            f"hostfwd=tcp:127.0.0.1:{self._internal_con_port}-:40000",
         ]
         for idx, (_iface, ep) in enumerate(self._endpoints):
             guest_udp = 10000 + idx
@@ -339,6 +342,10 @@ class QemuVrpRunner:
             cmd.extend(["-enable-kvm", "-cpu", "qemu32"])
         else:
             cmd.extend(["-cpu", "qemu32"])
+
+        proxy = TcpConsoleProxy(self.console_port, self._internal_con_port, name=self.node_name)
+        proxy.start()
+        self._console_proxy = proxy
 
         with open(self.work_dir / "qemu.log", "wb") as qemu_log:
             self.proc = subprocess.Popen(
@@ -444,31 +451,44 @@ class QemuVrpRunner:
                 time.sleep(0.35)
         raise TimeoutError(f"Timed out waiting for TCP port {port}")
 
-    def _wait_console_ready(self, timeout: float) -> None:
-        """Probe SLIRP-forwarded TCP 40000 until VRP keeps the connection open (not EOF)."""
+    def _wait_console_ready(self, timeout: float = 75.0) -> None:
+        """Probe SLIRP-forwarded TCP 40000 until VRP keeps the connection open, then hand to proxy."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self._stop_event.is_set():
             if self.proc and self.proc.poll() is not None:
                 raise RuntimeError(f"QEMU exited prematurely (code {self.proc.returncode})")
+            s: socket.socket | None = None
             try:
-                s = socket.create_connection(("127.0.0.1", self.console_port), timeout=2.0)
+                s = socket.create_connection(("127.0.0.1", self._internal_con_port), timeout=2.0)
                 s.settimeout(0.8)
+                initial = b""
                 try:
                     s.sendall(b"\r\n")
-                    data = s.recv(128)
+                    data = s.recv(512)
                     if data:
+                        initial = data
+                    else:
+                        # Empty recv (EOF) means SLIRP got ECONNREFUSED from guest
                         s.close()
-                        return
-                    # Empty recv (EOF) means SLIRP got ECONNREFUSED from guest
+                        time.sleep(0.5)
+                        continue
                 except socket.timeout:
                     # Socket stayed open without EOF -> VRP is listening!
+                    pass
+                proxy = self._console_proxy
+                if proxy is not None:
+                    proxy.attach_upstream(s, initial_data=initial)
+                else:
                     s.close()
-                    return
-                s.close()
+                return
             except OSError:
-                pass
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
             time.sleep(0.5)
-        raise TimeoutError(f"Timed out waiting for VRP console port {self.console_port}")
+        raise TimeoutError(f"Timed out waiting for VRP console port {self._internal_con_port}")
 
     def _handshake_control(self, timeout: float) -> None:
         deadline = time.monotonic() + timeout
@@ -572,6 +592,9 @@ class QemuVrpRunner:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._console_proxy is not None:
+            self._console_proxy.stop()
+            self._console_proxy = None
         if self._ctrl_sock is not None:
             try:
                 self._ctrl_sock.close()

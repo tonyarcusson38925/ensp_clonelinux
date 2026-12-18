@@ -132,6 +132,7 @@ def init_assets(
             "-I", "app/cfg",
             "-I", "app/vboxserver/devices/LSW/s3700",
             "-I", "app/vboxserver/devices/LSW/s5700",
+            "-I", "app/vboxserver/devices/FW/USG5500",
             "-d", str(extract_dir),
             str(exe_path),
         ]
@@ -175,17 +176,21 @@ def init_assets(
                 shutil.rmtree(EXAMPLES_DIR)
             shutil.copytree(ex_src, EXAMPLES_DIR)
 
-        lsw_src = extract_dir / "app" / "vboxserver" / "devices" / "LSW"
-        if lsw_src.exists():
-            for sw_name in ("s3700", "s5700"):
-                src_sw = lsw_src / sw_name
-                dst_sw = ASSETS_DIR / "wine_bins" / "LSW" / sw_name
-                if src_sw.exists() and (force or not (dst_sw / "eNSP_Switch.exe").exists()):
-                    if dst_sw.exists():
-                        shutil.rmtree(dst_sw)
-                    dst_sw.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(src_sw, dst_sw)
-                    log(f"Synced Win32 Wine switch assets: LSW/{sw_name}")
+        devices_src = extract_dir / "app" / "vboxserver" / "devices"
+        wine_specs = (
+            ("LSW/s3700", "eNSP_Switch.exe"),
+            ("LSW/s5700", "eNSP_Switch.exe"),
+            ("FW/USG5500", "eNSP_Firewall.exe"),
+        )
+        for rel_dir, exe_name in wine_specs:
+            src_dev = devices_src / rel_dir
+            dst_dev = ASSETS_DIR / "wine_bins" / rel_dir
+            if src_dev.exists() and (force or not (dst_dev / exe_name).exists()):
+                if dst_dev.exists():
+                    shutil.rmtree(dst_dev)
+                dst_dev.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src_dev, dst_dev)
+                log(f"Synced Win32 Wine assets: {rel_dir}")
 
         (META_DIR / "manifest.txt").write_text(
             f"source={src}\nimages={','.join(sorted(converted.keys()))}\n",

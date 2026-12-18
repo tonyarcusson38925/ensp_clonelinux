@@ -367,7 +367,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--name")
     p_an.add_argument("--x", type=float, default=200.0)
     p_an.add_argument("--y", type=float, default=200.0)
-    p_an.add_argument("--backend", choices=("auto", "native", "wine"), help="Switch execution backend")
+    p_an.add_argument("--backend", choices=("auto", "native", "wine"), help="Switch/firewall execution backend")
     p_an.set_defaults(func=_cmd_add_node)
 
     p_rn = sub.add_parser("rm-node", help="Remove a node from a topology")

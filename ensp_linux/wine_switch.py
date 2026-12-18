@@ -17,7 +17,9 @@ from .models import DeviceModel
 from .net_fabric import NetFabric, PortEndpoint, alloc_free_tcp_port, alloc_free_udp_port
 
 _WINPCAP_EXPORTS = (
+    "PacketAllocatePacket",
     "PacketCloseAdapter",
+    "PacketFreePacket",
     "PacketGetAdapterNames",
     "PacketGetDriverVersion",
     "PacketGetNetInfoEx",
@@ -25,25 +27,93 @@ _WINPCAP_EXPORTS = (
     "PacketGetReadEvent",
     "PacketGetStats",
     "PacketGetVersion",
+    "PacketInitPacket",
     "PacketOpenAdapter",
     "PacketReceivePacket",
     "PacketSendPacket",
+    "PacketSetBpf",
     "PacketSetBuff",
     "PacketSetHwFilter",
     "PacketSetMinToCopy",
+    "PacketSetNumWrites",
     "PacketSetReadTimeout",
 )
 
 _COPY_FILES = ("flash.dat", "lowmem.dat", "ifdbg.txt", "paf_vrp_53hi.txt")
 _COPY_DIRS = ("config",)
-_PATCH_SCHEMA_VERSION = "v2"
+_PATCH_SCHEMA_VERSION = "v3"
+_FW_PATCH_SCHEMA_VERSION = "fw_v1"
 _PREFIX_LOCK = threading.Lock()
 _PATCH_LOCK = threading.Lock()
+
+# Relative UDP ports bound by Win32 eNSP binaries as (base + SetWinSockOffset).
+# Stepping offsets by 200 guarantees non-overlapping port ranges across all Wine instances.
+_WINE_RELATIVE_UDP_PORTS = (
+    2753,
+    *range(2768, 2775),
+    2865,
+    2866,
+    4000,
+    10000,
+    *range(10101, 10105),
+    10198,
+    10199,
+)
+_WINSOCK_OFFSET_LOCK = threading.Lock()
+_RESERVED_WINSOCK_OFFSETS: set[int] = set()
 
 _LINK_KEEPALIVE_POLL = b"\x00\x00\x00\x01"
 _LINK_KEEPALIVE_UP = b"\x00\x00\x00\x02"
 _LINK_KEEPALIVE_DOWN = b"\x00\x00\x00\x03"
 _KEEPALIVE_PACKETS = (_LINK_KEEPALIVE_POLL, _LINK_KEEPALIVE_UP, _LINK_KEEPALIVE_DOWN)
+
+
+def _udp_port_free(port: int) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def alloc_winsock_offset() -> int:
+    """Allocate a non-overlapping SetWinSockOffset (step 200) whose UDP ports are currently free."""
+    with _WINSOCK_OFFSET_LOCK:
+        for off in range(200, 3800, 200):
+            if off in _RESERVED_WINSOCK_OFFSETS:
+                continue
+            if all(_udp_port_free(base + off) for base in _WINE_RELATIVE_UDP_PORTS):
+                _RESERVED_WINSOCK_OFFSETS.add(off)
+                return off
+    raise RuntimeError("No free SetWinSockOffset range available for Wine VRP instance")
+
+
+def release_winsock_offset(off: int) -> None:
+    """Release a previously reserved SetWinSockOffset."""
+    if off <= 0:
+        return
+    with _WINSOCK_OFFSET_LOCK:
+        _RESERVED_WINSOCK_OFFSETS.discard(off)
+
+
+def alloc_free_tcp_port_range(low: int, high: int) -> int:
+    """Allocate a free TCP port inside [low, high]."""
+    span = high - low + 1
+    start = int.from_bytes(os.urandom(2), "little") % span
+    for i in range(span):
+        port = low + ((start + i) % span)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", port))
+            return port
+        except OSError:
+            pass
+        finally:
+            sock.close()
+    raise RuntimeError(f"No free TCP port in range [{low}, {high}]")
 
 
 def wine_command() -> str | None:
@@ -127,8 +197,8 @@ def ensure_wine_prefix(prefix: Path | None = None, timeout: float = 25.0) -> Pat
 def build_stub_packet_dll() -> bytes:
     """Generate a minimal valid 32-bit PE DLL exporting stubbed WinPcap Packet* __cdecl symbols.
 
-    Every export returns 0 (`xor eax, eax; ret`), allowing Win32 eNSP_Switch.exe to resolve its
-    packet.dll import table cleanly under Wine without WinPcap kernel drivers.
+    PacketGetVersion returns a pointer to ASCII version string \"4.1.0.2980\" (eNSP_Firewall.exe
+    dereferences the returned pointer directly); all other exports return 0 (`xor eax, eax; ret`).
     """
     image_base = 0x10000000
     sec_align = 0x1000
@@ -137,13 +207,10 @@ def build_stub_packet_dll() -> bytes:
     rdata_rva = 0x2000
     image_size = 0x3000
 
-    # 3-byte stub (`xor eax, eax; ret`) per export, packed tightly in .text
-    stub = b"\x31\xc0\xc3"
-    n_exp = len(_WINPCAP_EXPORTS)
-    text_raw = (stub * n_exp).ljust(file_align, b"\x00")
-
-    # Build .rdata Export Directory
+    # Build .rdata Export Directory + version string first so PacketGetVersion knows its VA
     dll_name_bytes = b"packet.dll\x00"
+    ver_str_bytes = b"4.1.0.2980\x00"
+    n_exp = len(_WINPCAP_EXPORTS)
     eat_size = 4 * n_exp
     ept_size = 4 * n_exp
     eot_size = 2 * n_exp
@@ -154,13 +221,14 @@ def build_stub_packet_dll() -> bytes:
     eot_off = ept_off + ept_size
     strings_off = eot_off + eot_size
 
-    eat = b"".join(struct.pack("<I", text_rva + i * len(stub)) for i in range(n_exp))
-    eot = b"".join(struct.pack("<H", i) for i in range(n_exp))
-
     cur = strings_off
     dll_name_rva = rdata_rva + cur
     name_blobs = [dll_name_bytes]
     cur += len(dll_name_bytes)
+
+    ver_str_va = image_base + rdata_rva + cur
+    name_blobs.append(ver_str_bytes)
+    cur += len(ver_str_bytes)
 
     ept_entries = []
     for sym in _WINPCAP_EXPORTS:
@@ -169,6 +237,22 @@ def build_stub_packet_dll() -> bytes:
         name_blobs.append(blob)
         cur += len(blob)
     ept = b"".join(ept_entries)
+    eot = b"".join(struct.pack("<H", i) for i in range(n_exp))
+
+    # Build .text stubs per export (PacketGetVersion returns ver_str_va; others return 0)
+    ret0_stub = b"\x31\xc0\xc3"
+    ret_ver_stub = b"\xb8" + struct.pack("<I", ver_str_va) + b"\xc3"
+    text_chunks = []
+    eat_entries = []
+    text_cur = 0
+    for sym in _WINPCAP_EXPORTS:
+        eat_entries.append(struct.pack("<I", text_rva + text_cur))
+        stub = ret_ver_stub if sym == "PacketGetVersion" else ret0_stub
+        text_chunks.append(stub)
+        text_cur += len(stub)
+    eat = b"".join(eat_entries)
+    text_vsize = text_cur
+    text_raw = b"".join(text_chunks).ljust(file_align, b"\x00")
 
     exp_dir = struct.pack(
         "<IIHHIIIIIII",
@@ -240,7 +324,7 @@ def build_stub_packet_dll() -> bytes:
     sec_text = struct.pack(
         "<8sIIIIIIHHI",
         b".text\x00\x00\x00",
-        n_exp * len(stub),
+        text_vsize,
         text_rva,
         len(text_raw),
         text_ptr,
@@ -321,25 +405,94 @@ def patch_switch_exe_bytes(raw: bytes) -> bytes:
     return bytes(data)
 
 
-def ensure_patched_switch_exe(src_exe: Path) -> Path:
-    """Return cached Wine-patched copy of eNSP_Switch.exe outside the repo tree."""
+def patch_firewall_exe_bytes(raw: bytes, *, is_main: bool = True) -> bytes:
+    """Apply Wine compatibility patches to Win32 USG5500 binaries.
+
+    Extends `patch_switch_exe_bytes` with:
+    1. Stub out the DWARF SymInitialize wrapper (`xor eax, eax; ret`) so Wine dbghelp does not
+       abort on Fedora/Linux ntdll.so DWZ debug info.
+    2. On `eNSP_Firewall.exe` (`is_main=True`), fix the `setsockopt(SO_RCVBUF)` `optlen` bug
+       that passes `&optlen` (`lea edx`) instead of `optlen` (`mov edx`).
+    """
+    data = bytearray(patch_switch_exe_bytes(raw))
+
+    sym_pat = b"\xc7\x85\x78\xf9\xff\xff\x80\x06\x00\x00\x68\x78\x06\x00\x00"
+    sym_idx = data.find(sym_pat)
+    if sym_idx < 0:
+        raise ValueError("Cannot locate SymInitialize wrapper in firewall binary")
+    pro_pat = b"\x55\x8b\xec\x81\xec\x98\x06\x00\x00"
+    pro = data.rfind(pro_pat, max(0, sym_idx - 64), sym_idx)
+    if pro < 0:
+        raise ValueError("Cannot locate SymInitialize wrapper prologue in firewall binary")
+    data[pro : pro + 3] = b"\x31\xc0\xc3"
+
+    if is_main:
+        sock_pat = b"\xc7\x85\x48\xfe\xff\xff\x00\x00\x01\x00\xc7\x85\x4c\xfe\xff\xff\x04\x00\x00\x00"
+        sock_idx = data.find(sock_pat)
+        if sock_idx < 0:
+            raise ValueError("Cannot locate setsockopt SO_RCVBUF setup in eNSP_Firewall.exe")
+        lea_pat = b"\x8d\x95\x4c\xfe\xff\xff\x52"
+        win_end = min(len(data), sock_idx + len(sock_pat) + 64)
+        fixed = 0
+        pos = sock_idx + len(sock_pat)
+        while pos < win_end:
+            hit = data.find(lea_pat, pos, win_end)
+            if hit < 0:
+                break
+            data[hit] = 0x8B  # lea edx -> mov edx
+            fixed += 1
+            pos = hit + len(lea_pat)
+        if fixed != 2:
+            raise ValueError(f"Expected 2 setsockopt optlen instructions, patched {fixed}")
+
+    return bytes(data)
+
+
+def ensure_patched_exe(
+    src_exe: Path,
+    patch_fn: Callable[[bytes], bytes],
+    *,
+    cache_prefix: str,
+    schema: str,
+) -> Path:
+    """Return a cached Wine-patched copy of a Win32 executable outside the repo tree."""
     st = src_exe.stat()
     with open(src_exe, "rb") as fh:
         head = fh.read(65536)
     digest = hashlib.sha256(
-        f"{_PATCH_SCHEMA_VERSION}:{st.st_size}:{st.st_mtime_ns}".encode() + head
+        f"{schema}:{st.st_size}:{st.st_mtime_ns}".encode() + head
     ).hexdigest()[:16]
     cache_dir = wine_cache_dir()
-    dst = cache_dir / f"eNSP_Switch_{digest}.exe"
+    dst = cache_dir / f"{cache_prefix}_{digest}.exe"
     with _PATCH_LOCK:
         if dst.exists() and dst.stat().st_size == st.st_size:
             return dst
         cache_dir.mkdir(parents=True, exist_ok=True)
-        patched = patch_switch_exe_bytes(src_exe.read_bytes())
-        tmp = cache_dir / f".tmp_{digest}_{os.getpid()}.exe"
+        patched = patch_fn(src_exe.read_bytes())
+        tmp = cache_dir / f".tmp_{cache_prefix}_{digest}_{os.getpid()}.exe"
         tmp.write_bytes(patched)
         os.replace(tmp, dst)
     return dst
+
+
+def ensure_patched_switch_exe(src_exe: Path) -> Path:
+    """Return cached Wine-patched copy of eNSP_Switch.exe outside the repo tree."""
+    return ensure_patched_exe(
+        src_exe,
+        patch_switch_exe_bytes,
+        cache_prefix="eNSP_Switch",
+        schema=_PATCH_SCHEMA_VERSION,
+    )
+
+
+def ensure_patched_firewall_exe(src_exe: Path, *, is_main: bool = True) -> Path:
+    """Return cached Wine-patched copy of a USG5500 firewall binary outside the repo tree."""
+    return ensure_patched_exe(
+        src_exe,
+        lambda raw: patch_firewall_exe_bytes(raw, is_main=is_main),
+        cache_prefix=src_exe.stem,
+        schema=_FW_PATCH_SCHEMA_VERSION,
+    )
 
 
 def _sanitize_ident(name: str, fallback: str = "LSW1") -> str:
@@ -354,8 +507,26 @@ def _wine_slot_ifaces(model: DeviceModel) -> list[str]:
     return [i.name for i in model.interfaces[:24]]
 
 
-class WineSwitchRunner:
-    """Runner for original Win32 Huawei eNSP switches (S5700 / S3700) under 32-bit Wine."""
+def _symlink_file(link_path: Path, target_path: Path) -> None:
+    """Create or update a symlink pointing at `target_path`."""
+    resolved = target_path.resolve()
+    if link_path.is_symlink():
+        if link_path.resolve() != resolved:
+            link_path.unlink()
+            os.symlink(resolved, link_path)
+    elif link_path.exists():
+        link_path.unlink()
+        os.symlink(resolved, link_path)
+    else:
+        os.symlink(resolved, link_path)
+
+
+class _BaseWineVrpRunner:
+    """Shared Wine PTY, console TCP proxy, and lifecycle base for Win32 VRP runners."""
+
+    _connect_timeout_fallback: float = 9.0
+    _probe_after: float = 12.5
+    _ready_prompts: tuple[bytes, ...] = (b"<Huawei>",)
 
     def __init__(
         self,
@@ -388,10 +559,10 @@ class WineSwitchRunner:
         self._lock = threading.Lock()
         self._internal_con_port = 0
         self._server_port = 0
+        self._winsock_offset = 0
 
         self._tx_sock: socket.socket | None = None
         self._sel: selectors.BaseSelector | None = None
-        self._port_entries: list[tuple[str, int, socket.socket, PortEndpoint, bool]] = []
 
         self._con_srv: socket.socket | None = None
         self._con_upstream: socket.socket | None = None
@@ -405,6 +576,286 @@ class WineSwitchRunner:
         self.state = st
         if self.on_state:
             self.on_state(st)
+
+    def _bind_console_server(self) -> None:
+        """Bind external console proxy socket before process launch so clients do not hit ECONNREFUSED."""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", self.console_port))
+        srv.listen(8)
+        srv.setblocking(False)
+        self._con_srv = srv
+
+    def _launch_wine(self, argv: list[str], prefix: Path) -> subprocess.Popen:
+        """Spawn Wine process attached to a PTY master and log stdout/stderr to work_dir/wine.log."""
+        master, slave = pty.openpty()
+        os.set_blocking(master, False)
+        self._pty_master = master
+        log_fh = open(self.work_dir / "wine.log", "wb")
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(self.work_dir),
+                env=wine_env(prefix),
+                stdin=subprocess.DEVNULL,
+                stdout=slave,
+                stderr=slave,
+                start_new_session=True,
+            )
+        except Exception:
+            log_fh.close()
+            os.close(master)
+            self._pty_master = None
+            raise
+        finally:
+            os.close(slave)
+        self.proc = proc
+        self._log_fh = log_fh
+        return proc
+
+    def _pty_loop(self, log_fh) -> None:
+        master = self._pty_master
+        try:
+            while self._running and master is not None:
+                if self.proc is not None and self.proc.poll() is not None:
+                    if self._running:
+                        self._set_state("error" if self.proc.returncode else "stopped")
+                        self._running = False
+                    break
+                try:
+                    data = os.read(master, 4096)
+                except BlockingIOError:
+                    time.sleep(0.05)
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                with self._lock:
+                    self._pty_out.extend(data)
+                    if len(self._pty_out) > 65536:
+                        del self._pty_out[:32768]
+                try:
+                    log_fh.write(data)
+                    log_fh.flush()
+                except OSError:
+                    pass
+        finally:
+            try:
+                log_fh.close()
+            except OSError:
+                pass
+
+    def _broadcast_console(self, data: bytes) -> None:
+        self._con_tail.append(data)
+        dead = []
+        for c in list(self._con_clients):
+            try:
+                c.sendall(data)
+            except OSError:
+                dead.append(c)
+        for c in dead:
+            self._drop_client(c)
+
+    def _drop_client(self, c: socket.socket) -> None:
+        if c in self._con_clients:
+            self._con_clients.remove(c)
+        try:
+            c.close()
+        except OSError:
+            pass
+
+    def _ready_to_connect_console(self, elapsed: float) -> bool:
+        with self._lock:
+            return b"receive thread" in self._pty_out or (elapsed > self._connect_timeout_fallback)
+
+    def _console_loop(self) -> None:
+        import select as _select
+
+        boot_t0 = time.monotonic()
+        last_up_try = 0.0
+        last_probe = 0.0
+        while self._running:
+            srv = self._con_srv
+            if srv is None:
+                break
+
+            # Accept external console clients immediately
+            while True:
+                try:
+                    cli, _ = srv.accept()
+                except (BlockingIOError, OSError):
+                    break
+                cli.setblocking(False)
+                self._con_clients.append(cli)
+                # Replay recent console buffer if VRP already printed prompt/banner
+                if self._con_tail:
+                    try:
+                        cli.sendall(b"".join(self._con_tail))
+                    except OSError:
+                        self._drop_client(cli)
+
+            # Connect upstream once the Win32 VRP binary finishes console listener setup
+            now = time.monotonic()
+            if self._con_upstream is None and now - last_up_try >= 0.5:
+                if self._ready_to_connect_console(now - boot_t0):
+                    last_up_try = now
+                    try:
+                        up = socket.create_connection(("127.0.0.1", self._internal_con_port), timeout=0.5)
+                        up.setblocking(False)
+                        self._con_upstream = up
+                    except OSError:
+                        pass
+
+            # Send initial Enter after VRP finishes startup to reach CLI prompt
+            if (
+                self._con_upstream is not None
+                and self.state == "booting"
+                and now - boot_t0 > self._probe_after
+                and now - last_probe > 1.2
+            ):
+                last_probe = now
+                try:
+                    self._con_upstream.sendall(b"\r\n")
+                except OSError:
+                    try:
+                        self._con_upstream.close()
+                    except OSError:
+                        pass
+                    self._con_upstream = None
+
+            # Poll upstream & client sockets
+            r_socks = list(self._con_clients)
+            if self._con_upstream is not None:
+                r_socks.append(self._con_upstream)
+            if not r_socks:
+                time.sleep(0.05)
+                continue
+
+            try:
+                readable, _, _ = _select.select(r_socks, [], [], 0.1)
+            except (OSError, ValueError):
+                time.sleep(0.05)
+                continue
+
+            for sock in readable:
+                if sock is self._con_upstream:
+                    try:
+                        chunk = sock.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                        self._con_upstream = None
+                        continue
+                    self._broadcast_console(chunk)
+                    tail = b"".join(self._con_tail)[-512:]
+                    if b"Press ENTER" in tail and not self._auto_enter_sent:
+                        self._auto_enter_sent = True
+                        try:
+                            sock.sendall(b"\r\n")
+                        except OSError:
+                            pass
+                    if self.state == "booting" and any(p in tail for p in self._ready_prompts):
+                        self._set_state("running")
+                else:
+                    try:
+                        chunk = sock.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        self._drop_client(sock)
+                        continue
+                    if self._con_upstream is not None:
+                        try:
+                            self._con_upstream.sendall(chunk)
+                        except OSError:
+                            pass
+
+    def _terminate_proc(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+                self.proc.wait(timeout=0.3)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    self.proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.proc = None
+
+    def _cleanup_runtime(self, extra_socks: list[socket.socket | None] = ()) -> None:
+        if self._pty_master is not None:
+            try:
+                os.close(self._pty_master)
+            except OSError:
+                pass
+            self._pty_master = None
+
+        for sock in [self._con_srv, self._con_upstream, self._tx_sock, *self._con_clients, *extra_socks]:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        self._con_srv = None
+        self._con_upstream = None
+        self._tx_sock = None
+        self._con_clients.clear()
+
+        if self._sel is not None:
+            try:
+                self._sel.close()
+            except OSError:
+                pass
+            self._sel = None
+
+        for t in self._threads:
+            if t.is_alive():
+                t.join(timeout=1.5)
+        self._threads.clear()
+        self._set_state("stopped")
+
+
+class WineSwitchRunner(_BaseWineVrpRunner):
+    """Runner for original Win32 Huawei eNSP switches (S5700 / S3700) under 32-bit Wine."""
+
+    def __init__(
+        self,
+        *,
+        node_id: str,
+        node_name: str,
+        model: DeviceModel,
+        exe_path: Path,
+        work_dir: Path,
+        fabric: NetFabric,
+        mac: str = "00:e0:fc:00:02:01",
+        console_port: int = 0,
+        on_state: Callable[[str], None] | None = None,
+    ) -> None:
+        super().__init__(
+            node_id=node_id,
+            node_name=node_name,
+            model=model,
+            exe_path=exe_path,
+            work_dir=work_dir,
+            fabric=fabric,
+            mac=mac,
+            console_port=console_port,
+            on_state=on_state,
+        )
+        self._port_entries: list[tuple[str, int, socket.socket, PortEndpoint, bool]] = []
 
     def _prepare_workdir(self) -> Path:
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -429,27 +880,19 @@ class WineSwitchRunner:
             os.symlink(entry.resolve(), dst)
 
         exe_link = self.work_dir / "eNSP_Switch.exe"
-        if exe_link.is_symlink():
-            if exe_link.resolve() != patched_exe.resolve():
-                exe_link.unlink()
-                os.symlink(patched_exe, exe_link)
-        elif exe_link.exists():
-            exe_link.unlink()
-            os.symlink(patched_exe, exe_link)
-        else:
-            os.symlink(patched_exe, exe_link)
+        _symlink_file(exe_link, patched_exe)
 
         pkt_dll = self.work_dir / "packet.dll"
         dll_bytes = build_stub_packet_dll()
-        if not pkt_dll.exists() or pkt_dll.stat().st_size != len(dll_bytes):
+        if not pkt_dll.exists() or pkt_dll.read_bytes() != dll_bytes:
             pkt_dll.write_bytes(dll_bytes)
 
-        # Remove stale runtime flash/lowmem only if size differs? No, preserve flash.dat across restarts
-        # so saved configs work, while ensuring initial lowmem.dat/flash.dat exist from src_dir above.
+        # Preserve flash.dat across restarts so saved configs survive, while keeping initial copy above
         return exe_link
 
     def _setup_ports_and_hardcfg(self) -> None:
-        self._internal_con_port = alloc_free_tcp_port()
+        self._internal_con_port = alloc_free_tcp_port_range(14000, 19999)
+        self._winsock_offset = alloc_winsock_offset()
         self._server_port = alloc_free_udp_port()
         self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sel = selectors.DefaultSelector()
@@ -492,7 +935,7 @@ class WineSwitchRunner:
 
         lines.extend([
             "SetMemorySize 128",
-            "SetWinSockOffset 800",
+            f"SetWinSockOffset {self._winsock_offset}",
             "SetSelfSlot 17 -ChassisId 1 -ChassisType center -SysType S3300",
         ])
         (self.work_dir / "hardcfg.tcl").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -508,81 +951,30 @@ class WineSwitchRunner:
 
         prefix = ensure_wine_prefix()
         exe_link = self._prepare_workdir()
-
-        # Bind console proxy server first so clients connecting early don't get ECONNREFUSED
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", self.console_port))
-        srv.listen(8)
-        srv.setblocking(False)
-        self._con_srv = srv
+        self._bind_console_server()
 
         self._running = True
         self._pty_out.clear()
         self._con_tail.clear()
         self._auto_enter_sent = False
-        self._setup_ports_and_hardcfg()
+        try:
+            self._setup_ports_and_hardcfg()
+        except Exception:
+            self._running = False
+            self.stop()
+            raise
         self._set_state("booting")
 
         mac_dash = self.mac.lower().replace(":", "-")
-        master, slave = pty.openpty()
-        os.set_blocking(master, False)
-        self._pty_master = master
-        log_fh = open(self.work_dir / "wine.log", "wb")
-
-        try:
-            self.proc = subprocess.Popen(
-                [cmd, str(exe_link), "sim", f"system_mac={mac_dash}"],
-                cwd=str(self.work_dir),
-                env=wine_env(prefix),
-                stdin=subprocess.DEVNULL,
-                stdout=slave,
-                stderr=slave,
-                start_new_session=True,
-            )
-        finally:
-            os.close(slave)
+        self._launch_wine([cmd, str(exe_link), "sim", f"system_mac={mac_dash}"], prefix)
 
         self._threads = [
-            threading.Thread(target=self._pty_loop, args=(log_fh,), daemon=True, name=f"wine-pty-{self.node_id}"),
+            threading.Thread(target=self._pty_loop, args=(self._log_fh,), daemon=True, name=f"wine-pty-{self.node_id}"),
             threading.Thread(target=self._udp_loop, daemon=True, name=f"wine-udp-{self.node_id}"),
             threading.Thread(target=self._console_loop, daemon=True, name=f"wine-con-{self.node_id}"),
         ]
         for t in self._threads:
             t.start()
-
-    def _pty_loop(self, log_fh) -> None:
-        master = self._pty_master
-        try:
-            while self._running and master is not None:
-                if self.proc is not None and self.proc.poll() is not None:
-                    if self._running:
-                        self._set_state("error" if self.proc.returncode else "stopped")
-                        self._running = False
-                    break
-                try:
-                    data = os.read(master, 4096)
-                except BlockingIOError:
-                    time.sleep(0.05)
-                    continue
-                except OSError:
-                    break
-                if not data:
-                    break
-                with self._lock:
-                    self._pty_out.extend(data)
-                    if len(self._pty_out) > 65536:
-                        del self._pty_out[:32768]
-                try:
-                    log_fh.write(data)
-                    log_fh.flush()
-                except OSError:
-                    pass
-        finally:
-            try:
-                log_fh.close()
-            except OSError:
-                pass
 
     def _udp_loop(self) -> None:
         sel = self._sel
@@ -630,190 +1022,11 @@ class WineSwitchRunner:
                         except OSError:
                             pass
 
-    def _broadcast_console(self, data: bytes) -> None:
-        self._con_tail.append(data)
-        dead = []
-        for c in list(self._con_clients):
-            try:
-                c.sendall(data)
-            except OSError:
-                dead.append(c)
-        for c in dead:
-            self._drop_client(c)
-
-    def _drop_client(self, c: socket.socket) -> None:
-        if c in self._con_clients:
-            self._con_clients.remove(c)
-        try:
-            c.close()
-        except OSError:
-            pass
-
-    def _console_loop(self) -> None:
-        boot_t0 = time.monotonic()
-        last_up_try = 0.0
-        last_probe = 0.0
-        while self._running:
-            srv = self._con_srv
-            if srv is None:
-                break
-
-            # Accept external console clients immediately
-            while True:
-                try:
-                    cli, _ = srv.accept()
-                except BlockingIOError:
-                    break
-                except OSError:
-                    break
-                cli.setblocking(False)
-                self._con_clients.append(cli)
-                # Replay recent console buffer if VRP already printed prompt/banner
-                if self._con_tail:
-                    try:
-                        cli.sendall(b"".join(self._con_tail))
-                    except OSError:
-                        self._drop_client(cli)
-
-            # Connect upstream once eNSP_Switch.exe finishes interface socket setup
-            now = time.monotonic()
-            if self._con_upstream is None and now - last_up_try >= 0.5:
-                with self._lock:
-                    ready_to_connect = b"receive thread" in self._pty_out or (now - boot_t0 > 9.0)
-                if ready_to_connect:
-                    last_up_try = now
-                    try:
-                        up = socket.create_connection(("127.0.0.1", self._internal_con_port), timeout=0.5)
-                        up.setblocking(False)
-                        self._con_upstream = up
-                    except OSError:
-                        pass
-
-            # Send initial Enter after VRP finishes IOS/VRP startup (~12.5s) to reach <Huawei> prompt
-            if (
-                self._con_upstream is not None
-                and self.state == "booting"
-                and now - boot_t0 > 12.5
-                and now - last_probe > 1.2
-            ):
-                last_probe = now
-                try:
-                    self._con_upstream.sendall(b"\r\n")
-                except OSError:
-                    try:
-                        self._con_upstream.close()
-                    except OSError:
-                        pass
-                    self._con_upstream = None
-
-            # Poll upstream & client sockets
-            r_socks = list(self._con_clients)
-            if self._con_upstream is not None:
-                r_socks.append(self._con_upstream)
-            if not r_socks:
-                time.sleep(0.05)
-                continue
-
-            import select as _select
-            try:
-                readable, _, _ = _select.select(r_socks, [], [], 0.1)
-            except (OSError, ValueError):
-                time.sleep(0.05)
-                continue
-
-            for sock in readable:
-                if sock is self._con_upstream:
-                    try:
-                        chunk = sock.recv(4096)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        chunk = b""
-                    if not chunk:
-                        try:
-                            sock.close()
-                        except OSError:
-                            pass
-                        self._con_upstream = None
-                        continue
-                    self._broadcast_console(chunk)
-                    tail = b"".join(self._con_tail)[-512:]
-                    if b"Press ENTER" in tail and not self._auto_enter_sent:
-                        self._auto_enter_sent = True
-                        try:
-                            sock.sendall(b"\r\n")
-                        except OSError:
-                            pass
-                    if self.state == "booting" and b"<Huawei>" in tail:
-                        self._set_state("running")
-                else:
-                    try:
-                        chunk = sock.recv(4096)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        chunk = b""
-                    if not chunk:
-                        self._drop_client(sock)
-                        continue
-                    if self._con_upstream is not None:
-                        try:
-                            self._con_upstream.sendall(chunk)
-                        except OSError:
-                            pass
-
     def stop(self) -> None:
         self._running = False
-        if self.proc is not None and self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-                self.proc.wait(timeout=0.3)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    self.proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
-        self.proc = None
-
-        if self._pty_master is not None:
-            try:
-                os.close(self._pty_master)
-            except OSError:
-                pass
-            self._pty_master = None
-
-        for sock in [self._con_srv, self._con_upstream, self._tx_sock, *self._con_clients]:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-        self._con_srv = None
-        self._con_upstream = None
-        self._tx_sock = None
-        self._con_clients.clear()
-
-        if self._sel is not None:
-            try:
-                self._sel.close()
-            except OSError:
-                pass
-            self._sel = None
-
-        for _, _, py_sock, _, _ in self._port_entries:
-            try:
-                py_sock.close()
-            except OSError:
-                pass
+        self._terminate_proc()
+        release_winsock_offset(self._winsock_offset)
+        self._winsock_offset = 0
+        port_socks = [py_sock for _, _, py_sock, _, _ in self._port_entries]
         self._port_entries.clear()
-
-        for t in self._threads:
-            if t.is_alive():
-                t.join(timeout=1.5)
-        self._threads.clear()
-
-        self._set_state("stopped")
+        self._cleanup_runtime(extra_socks=port_socks)

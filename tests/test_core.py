@@ -239,12 +239,14 @@ class TestWineSwitchHelpers(unittest.TestCase):
         self.assertEqual(machine, 0x014C)
         for sym in _WINPCAP_EXPORTS:
             self.assertIn(sym.encode("ascii") + b"\x00", raw)
+        self.assertIn(b"4.1.0.2980\x00", raw)
 
     def test_switch_backend_selection(self) -> None:
         import os
         from unittest import mock
         from ensp_linux.switch_vrp import NativeSwitchVrp
         from ensp_linux.vm import LabManager
+        from ensp_linux.wine_firewall import WineFirewallRunner
         from ensp_linux.wine_switch import WineSwitchRunner
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -255,14 +257,24 @@ class TestWineSwitchHelpers(unittest.TestCase):
             n_wine.settings["backend"] = "wine"
             n_auto = topo.add_node("S5700", name="SW_AUTO")
 
+            fw_nat = topo.add_node("USG5500", name="FW_NAT")
+            fw_nat.settings["backend"] = "native"
+            fw_wine = topo.add_node("USG5500", name="FW_WINE")
+            fw_wine.settings["backend"] = "wine"
+            fw_auto = topo.add_node("USG5500", name="FW_AUTO")
+
             mgr = LabManager(topo, lab_dir=Path(tmp) / "lab")
             try:
                 self.assertIsInstance(mgr._create_runner(n_nat), NativeSwitchVrp)
+                self.assertIsInstance(mgr._create_runner(fw_nat), NativeSwitchVrp)
 
                 with mock.patch("ensp_linux.vm.wine_available", return_value=False):
                     with self.assertRaises(RuntimeError):
                         mgr._create_runner(n_wine)
+                    with self.assertRaises(RuntimeError):
+                        mgr._create_runner(fw_wine)
                     self.assertIsInstance(mgr._create_runner(n_auto), NativeSwitchVrp)
+                    self.assertIsInstance(mgr._create_runner(fw_auto), NativeSwitchVrp)
 
                 exe = Path("assets/wine_bins/LSW/s5700/eNSP_Switch.exe")
                 if exe.exists():
@@ -270,6 +282,58 @@ class TestWineSwitchHelpers(unittest.TestCase):
                         self.assertIsInstance(mgr._create_runner(n_auto), WineSwitchRunner)
                         with mock.patch.dict(os.environ, {"ENSP_SWITCH_BACKEND": "native"}):
                             self.assertIsInstance(mgr._create_runner(n_auto), NativeSwitchVrp)
+
+                fw_exe = Path("assets/wine_bins/FW/USG5500/eNSP_Firewall.exe")
+                if fw_exe.exists():
+                    with mock.patch("ensp_linux.vm.wine_available", return_value=True):
+                        self.assertIsInstance(mgr._create_runner(fw_auto), WineFirewallRunner)
+                        with mock.patch.dict(os.environ, {"ENSP_SWITCH_BACKEND": "native"}):
+                            self.assertIsInstance(mgr._create_runner(fw_auto), NativeSwitchVrp)
             finally:
                 mgr.stop_all()
+
+    def test_firewall_exe_patch_helpers(self) -> None:
+        from ensp_linux.wine_switch import patch_firewall_exe_bytes
+
+        base = Path("assets/wine_bins/FW/USG5500")
+        main_exe = base / "eNSP_Firewall.exe"
+        if not main_exe.exists():
+            self.skipTest("USG5500 assets not present")
+
+        patched_main = patch_firewall_exe_bytes(main_exe.read_bytes(), is_main=True)
+        self.assertEqual(len(patched_main), main_exe.stat().st_size)
+
+        for rel in ("component1/eNSP_FW_P1.exe", "component2/eNSP_FW_P2.exe"):
+            sub_exe = base / rel
+            patched_sub = patch_firewall_exe_bytes(sub_exe.read_bytes(), is_main=False)
+            self.assertEqual(len(patched_sub), sub_exe.stat().st_size)
+
+    def test_winsock_offset_allocation_unique(self) -> None:
+        from ensp_linux.wine_switch import alloc_winsock_offset, release_winsock_offset
+
+        o1 = alloc_winsock_offset()
+        o2 = alloc_winsock_offset()
+        try:
+            self.assertNotEqual(o1, o2)
+        finally:
+            release_winsock_offset(o1)
+            release_winsock_offset(o2)
+
+    def test_runtime_state_updates_on_callback(self) -> None:
+        import json
+        from ensp_linux.vm import LabManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            topo = Topology("rt_cb_test")
+            n = topo.add_node("S5700", name="SW1")
+            n.settings["backend"] = "native"
+            mgr = LabManager(topo, lab_dir=Path(tmp) / "lab")
+            try:
+                runner = mgr.start_node(n.id)
+                runner._set_state("custom_state")
+                rt = json.loads(mgr.runtime_state_path().read_text(encoding="utf-8"))
+                self.assertEqual(rt["nodes"][0]["state"], "custom_state")
+            finally:
+                mgr.stop_all()
+            self.assertFalse(mgr.runtime_state_path().exists())
 
