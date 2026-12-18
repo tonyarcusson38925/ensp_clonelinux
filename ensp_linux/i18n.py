@@ -4,7 +4,7 @@ SUPPORTED_LANGS = ("zh", "en")
 
 STRINGS = {
     "zh": {
-        "app_title": "eNSP Linux — 华为网络仿真平台",
+        "app_title": "eNSP Linux — 非官方 Linux 兼容仿真工作台",
         "ready": "就绪",
         "assets_missing": "尚未初始化资源，请点击“初始化资源”或运行 ./ensp init-assets",
         "assets_ready": "资源已就绪",
@@ -59,7 +59,7 @@ STRINGS = {
         "hint_default": "双击设备打开独立 TTY 窗口 · 右键设备/注释/画布可操作",
     },
     "en": {
-        "app_title": "eNSP Linux — Huawei Network Simulation Workbench",
+        "app_title": "eNSP Linux — Unofficial Network Simulation Workbench",
         "ready": "Ready",
         "assets_missing": "Assets not initialized. Click 'Init Assets' or run ./ensp init-assets",
         "assets_ready": "Assets ready",

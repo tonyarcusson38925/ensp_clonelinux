@@ -1,12 +1,18 @@
 # eNSP Linux (`ensp-linux`)
 
-Native Linux runner and GTK4 visual workbench for **Huawei eNSP (`V100R003C00SPC200T`)** using QEMU/KVM, extracting base VDI virtual machine images, resource templates, UI icons, and example `.topo` labs directly from your local eNSP installer.
+Unofficial native Linux compatibility runner and GTK4 visual workbench for **eNSP (`V100R003C00SPC200T`)** using QEMU/KVM and 32-bit Wine, extracting base VDI virtual machine images, resource templates, UI icons, and example `.topo` labs directly from your local eNSP installer.
+
+## Repository Scope & Disclaimer
+
+This repository contains **only** the open-source Linux runner, network fabric, and GTK4 workbench source code. It intentionally does **not** include or redistribute any Huawei eNSP installer, VRP disk images (`.vdi` / `.qcow2`), Win32 executables/DLLs (`eNSP_Switch.exe` / `eNSP_Firewall.exe`), icons, or `.topo` labs — all such third-party files are excluded via `.gitignore`.
+
+Obtain the original eNSP installer through legitimate channels and comply with its license terms. Huawei and eNSP are trademarks of Huawei Technologies Co., Ltd. This project is an independent, unofficial interoperability tool and is **not** affiliated with, endorsed by, or an official release of Huawei Technologies Co., Ltd.
 
 ## Features
-- **Real Huawei VRP Routers & WLAN (QEMU/KVM)**: Runs `AR1220`, `AR2220`, `AR2240`, `AR3260`, `AC6005`, `AC6605`, `AP2030DN`, `AP6050DN`, and `AD9430DN` directly via `qemu-system-i386 -enable-kvm` using the reverse-engineered `agentd` COM2 / FTP / TCP `56789` / TCP `40000` / UDP dataplane protocol — **no VirtualBox, no root privileges**.
-- **Real Huawei VRP Switches & Firewall (32-bit Wine)**: Runs original Win32 `eNSP_Switch.exe` (`S5700` / `S3700`) and `eNSP_Firewall.exe` (`USG5500` with security zones, interzone policies, NAT, etc.) directly on Linux via 32-bit `wine32` (`WINEARCH=win32`) with auto-patched memory layout/Wine fixes, pure-Python stub `packet.dll`, TCP console bridge, and UDP link-keepalive dataplane bridged seamlessly into `NetFabric`.
+- **Real VRP Routers & WLAN (QEMU/KVM)**: Runs `AR1220`, `AR2220`, `AR2240`, `AR3260`, `AC6005`, `AC6605`, `AP2030DN`, `AP6050DN`, and `AD9430DN` directly via `qemu-system-i386 -enable-kvm` using the reverse-engineered `agentd` COM2 / FTP / TCP `56789` / TCP `40000` / UDP dataplane protocol — **no VirtualBox, no root privileges**.
+- **Real VRP Switches & Firewall (32-bit Wine)**: Runs `eNSP_Switch.exe` (`S5700` / `S3700`) and `eNSP_Firewall.exe` (`USG5500` with security zones, interzone policies, NAT, etc.) directly on Linux via 32-bit `wine32` (`WINEARCH=win32`) with runtime compatibility patches, pure-Python stub `packet.dll`, TCP console bridge, and UDP link-keepalive dataplane bridged seamlessly into `NetFabric`.
 - **Virtual Hosts & Cloud**: Native `PC`, `Server`, `Hub`, and `Cloud` nodes with real ARP/ICMP/IPv4 stacks.
-- **GTK4 + VTE 3.91 Visual Workbench**: Topology canvas with extracted eNSP icons, drag-and-drop wiring, live link status, embedded VTE console tabs, bilingual **简体中文 / English** UI, `.topo` XML import/export, and `.pcap` packet capture.
+- **GTK4 + VTE 3.91 Visual Workbench**: Topology canvas with drag-and-drop device placement, eNSP-style copper cable wiring, canvas text annotations, right-click node/link context menus, standalone TTY terminal windows, bilingual **简体中文 / English** UI, `.topo` XML import/export, and `.pcap` packet capture.
 
 ## Requirements (Fedora / Linux)
 - `qemu-system-i386`, `qemu-img` (with `/dev/kvm`)
@@ -46,3 +52,7 @@ Native Linux runner and GTK4 visual workbench for **Huawei eNSP (`V100R003C00SPC
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## License
+
+Source code in this repository is licensed under the [MIT License](LICENSE). Third-party binaries and disk images extracted locally by the user remain subject to their respective owners' licenses.
