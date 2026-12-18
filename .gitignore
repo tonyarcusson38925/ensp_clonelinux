@@ -23,3 +23,4 @@ projects/
 # Local IDE / OS
 .DS_Store
 *.log
+.zword/

@@ -30,56 +30,46 @@ class DeviceModel:
     interfaces: tuple[InterfaceDef, ...] = field(default_factory=tuple)
 
 
-def _ar_interfaces(ge_count: int = 2, eth_count: int = 8) -> tuple[InterfaceDef, ...]:
-    """Build AR router interface list matching eNSP AR_Base resource.cfg layout.
+def _ar_interfaces(ge_count: int = 1, eth_count: int = 8) -> tuple[InterfaceDef, ...]:
+    """Build AR router interface list matching AR_Base resource.cfg layout.
 
-    On AR_Base, dev_base_2 enumerates interface[0..] from resource.cfg.
-    Using port_name:Ethernet cpu_port:0..7 mod_id:0 maps to Ethernet0/0/0..7 and
-    port_name:Ethernet cpu_port:8.. mod_id:1 maps to GE0/0/0.. or vice versa;
-    we verify exact VRP interface names on live boot and keep clean GE0/0/0..
-    aliases for topology wiring.
+    Ethernet0/0/0..7 (mod_id=0) are L2 switch ports;
+    Ethernet0/0/8 (mod_id=1, port_id=0, encap_flag=5, engine_type=1) is the routed L3 port.
     """
     ifaces: list[InterfaceDef] = []
-    # GE interfaces first in topology display (GE0/0/0..), mapped cleanly to resource.cfg indices
-    idx = 0
-    for i in range(ge_count):
-        ifaces.append(
-            InterfaceDef(
-                name=f"GE0/0/{i}",
-                short=f"GE0/0/{i}",
-                slot_index=idx,
-                port_name="Ethernet",
-                cpu_port=idx,
-                encap_flag=0 if i < 8 else 5,
-                engine_type=3,
-                port_type=0,
-                mod_id=0,
-                port_id=idx,
-                phy_id=1,
-            )
-        )
-        idx += 1
     for i in range(eth_count):
-        mod_id = 0 if idx < 8 else 1
-        port_id = idx if idx < 8 else (idx - 8)
-        encap = 0 if idx < 8 else 5
-        engine = 3 if idx < 8 else 1
         ifaces.append(
             InterfaceDef(
                 name=f"Ethernet0/0/{i}",
                 short=f"E0/0/{i}",
-                slot_index=idx,
+                slot_index=i,
                 port_name="Ethernet",
-                cpu_port=idx,
-                encap_flag=encap,
-                engine_type=engine,
+                cpu_port=i,
+                encap_flag=0,
+                engine_type=3,
                 port_type=0,
-                mod_id=mod_id,
-                port_id=port_id,
+                mod_id=0,
+                port_id=i,
                 phy_id=1,
             )
         )
-        idx += 1
+    for j in range(ge_count):
+        idx = eth_count + j
+        ifaces.append(
+            InterfaceDef(
+                name=f"Ethernet0/0/{idx}",
+                short=f"E0/0/{idx}",
+                slot_index=idx,
+                port_name="Ethernet",
+                cpu_port=idx,
+                encap_flag=5,
+                engine_type=1,
+                port_type=0,
+                mod_id=1,
+                port_id=j,
+                phy_id=1,
+            )
+        )
     return tuple(ifaces)
 
 
@@ -133,7 +123,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         icon_file="AR1220_all.png",
         default_prefix="R",
         description="Huawei AR1220 VRP Router (QEMU/KVM)",
-        interfaces=_ar_interfaces(2, 8),
+        interfaces=_ar_interfaces(1, 8),
     ),
     "AR2220": DeviceModel(
         model="AR2220",
@@ -145,7 +135,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         icon_file="AR2220_all.png",
         default_prefix="R",
         description="Huawei AR2220 VRP Router (QEMU/KVM)",
-        interfaces=_ar_interfaces(2, 8),
+        interfaces=_ar_interfaces(1, 8),
     ),
     "AR2240": DeviceModel(
         model="AR2240",
@@ -157,7 +147,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         icon_file="AR2240_all.png",
         default_prefix="R",
         description="Huawei AR2240 VRP Router (QEMU/KVM)",
-        interfaces=_ar_interfaces(4, 8),
+        interfaces=_ar_interfaces(1, 8),
     ),
     "AR3260": DeviceModel(
         model="AR3260",
@@ -169,7 +159,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         icon_file="AR3260_all.png",
         default_prefix="R",
         description="Huawei AR3260 VRP Router (QEMU/KVM)",
-        interfaces=_ar_interfaces(4, 8),
+        interfaces=_ar_interfaces(1, 8),
     ),
     "S3700": DeviceModel(
         model="S3700",
@@ -380,4 +370,9 @@ def resolve_interface(model: DeviceModel, iface_name: str) -> InterfaceDef:
     for iface in model.interfaces:
         if iface.name.lower() == needle or iface.short.lower() == needle:
             return iface
+    # On AR routers, map GE0/0/0 (used in .topo files) to Ethernet0/0/8 (the L3 port)
+    if model.category == "router" and needle in ("ge0/0/0", "ge0/0/1"):
+        for iface in model.interfaces:
+            if iface.name == "Ethernet0/0/8":
+                return iface
     raise ValueError(f"Unknown interface '{iface_name}' for model {model.model}")

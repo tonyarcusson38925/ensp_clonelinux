@@ -59,7 +59,8 @@ class PortEndpoint:
     rx_callback: Callable[[bytes], None] | None = None
     udp_rx_sock: socket.socket | None = None
     udp_rx_port: int = 0          # host listens here for frames FROM guest/external process
-    udp_tx_port: int = 0          # host sends frames TO guest/external process on 127.0.0.1:udp_tx_port
+    udp_tx_port: int = 0          # optional static UDP target port (e.g. Wine/external)
+    udp_peer_addr: tuple[str, int] | None = None  # learned SLIRP NAT peer address
     peer: "PortEndpoint | None" = None
     captures: list[PcapWriter] = field(default_factory=list)
     tx_bytes: int = 0
@@ -95,6 +96,10 @@ class NetFabric:
                     ep.udp_rx_sock.close()
                 except OSError:
                     pass
+        try:
+            self._udp_send_sock.close()
+        except OSError:
+            pass
         for cap in caps:
             cap.close()
 
@@ -204,6 +209,8 @@ class NetFabric:
             dest.rx_bytes += len(frame)
             caps = list(dest.captures)
             cb = dest.rx_callback
+            rx_sock = dest.udp_rx_sock
+            peer_addr = dest.udp_peer_addr
             tx_port = dest.udp_tx_port
         for cap in caps:
             cap.write(frame)
@@ -211,6 +218,11 @@ class NetFabric:
             try:
                 cb(frame)
             except Exception:
+                pass
+        elif rx_sock is not None and peer_addr is not None:
+            try:
+                rx_sock.sendto(frame, peer_addr)
+            except OSError:
                 pass
         elif tx_port:
             try:
@@ -224,23 +236,33 @@ class NetFabric:
             return
         while self._running:
             try:
-                data, _addr = sock.recvfrom(65535)
+                data, addr = sock.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
                 break
-            # Ignore 4-byte eNSP keepalive probes; forward valid Ethernet frames (>= 14 bytes)
-            if len(data) < 14:
+            if not data:
                 continue
             with self._lock:
-                ep.tx_frames += 1
-                ep.tx_bytes += len(data)
-                caps = list(ep.captures)
+                ep.udp_peer_addr = addr
                 peer = ep.peer
+                if len(data) >= 14:
+                    ep.tx_frames += 1
+                    ep.tx_bytes += len(data)
+                    caps = list(ep.captures)
+                else:
+                    caps = []
             for cap in caps:
                 cap.write(data)
             if peer is not None:
-                self._deliver(peer, data)
+                if len(data) >= 14:
+                    self._deliver(peer, data)
+                elif len(data) == 4 and data == b"\x00\x00\x00\x01":
+                    # eNSP VBoxServer keepalive protocol: reply htonl(2) via same socket & NAT addr
+                    try:
+                        sock.sendto(b"\x00\x00\x00\x02", addr)
+                    except OSError:
+                        pass
 
     def start_capture(self, node_id: str, if_name: str, out_path: str | Path) -> Path:
         key_str = f"{node_id}:{if_name}"
