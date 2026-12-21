@@ -162,6 +162,14 @@ class TestGui(unittest.TestCase):
             self.assertAlmostEqual(wx_before, wx_after, places=5)
             self.assertAlmostEqual(wy_before, wy_after, places=5)
 
+            # Async runner error is surfaced in status bar
+            host.state = "error"
+            host.last_error = "simulated boot timeout"
+            win._refresh_all()
+            self.assertIn("simulated boot timeout", win.status_label.get_text())
+            host.state = "running"
+            host.last_error = ""
+
             win._delete_node(pc.id)
             self.assertNotIn(pc.id, win._config_dialogs)
         finally:

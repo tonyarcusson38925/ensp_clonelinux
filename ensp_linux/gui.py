@@ -4,6 +4,7 @@ import logging
 import math
 import sys
 import threading
+import time
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -1257,6 +1258,17 @@ class EnspWindow(Gtk.ApplicationWindow):
         hdr = Gtk.Label(label=f"{node.name} ({node.model}) · {self._tr(st_key)}", xalign=0.0)
         hdr.add_css_class("menu-header")
         box.append(hdr)
+        if st == "error":
+            runner = self.manager.runners.get(node.id)
+            err_txt = getattr(runner, "last_error", "") if runner else ""
+            if err_txt:
+                err_lbl = Gtk.Label(label=err_txt, xalign=0.0)
+                err_lbl.set_wrap(True)
+                err_lbl.set_max_width_chars(38)
+                err_lbl.add_css_class("cfg-error")
+                err_lbl.set_margin_start(8)
+                err_lbl.set_margin_end(8)
+                box.append(err_lbl)
         box.append(Gtk.Separator())
 
         def _add_item(label_txt: str, cb) -> Gtk.Button:
@@ -1737,6 +1749,15 @@ class EnspWindow(Gtk.ApplicationWindow):
         if self.tool_mode == "note":
             self._set_status(self._tr("hint_note_tool"))
             return
+        err_notes = []
+        for n in self.topo.nodes:
+            r = self.manager.runners.get(n.id)
+            if r is not None and getattr(r, "state", "") == "error":
+                detail = getattr(r, "last_error", "") or "failed"
+                err_notes.append(f"{n.name}: {detail}")
+        if err_notes:
+            self._set_status(f"{self.topo.name} | Error — " + "; ".join(err_notes))
+            return
         ready_txt = self._tr("assets_ready") if assets_ready() else self._tr("assets_missing")
         self._set_status(f"{self.topo.name} | {ready_txt} | {self._tr('hint_default')}")
 
@@ -1839,6 +1860,8 @@ class EnspWindow(Gtk.ApplicationWindow):
                 for n in list(self.topo.nodes):
                     try:
                         self.manager.start_node(n.id)
+                        if not n.model_def().backend.startswith("native_"):
+                            time.sleep(0.35)
                     except Exception as exc:
                         errors.append(f"{n.name}: {exc}")
                 self.manager.sync_links()

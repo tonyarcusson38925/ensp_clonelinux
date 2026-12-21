@@ -406,6 +406,39 @@ class TestWineSwitchHelpers(unittest.TestCase):
             for p in udp_ports:
                 release_udp_port(p)
 
+    def test_qemu_boot_log_and_ftp_retry(self) -> None:
+        from unittest import mock
+        from ensp_linux.vrp_agent import QemuVrpRunner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fabric = NetFabric()
+            try:
+                r = QemuVrpRunner(
+                    "ad-id",
+                    "AD1",
+                    resolve_model("AD9430DN"),
+                    Path("dummy.qcow2"),
+                    Path(tmp) / "ad1",
+                    fabric,
+                )
+                try:
+                    calls = {"n": 0}
+
+                    def _flaky(*_a, **_kw):
+                        calls["n"] += 1
+                        if calls["n"] < 2:
+                            raise TimeoutError("transient ftp timeout")
+
+                    with mock.patch("ensp_linux.vrp_agent._ftp_active_put", side_effect=_flaky):
+                        r._ftp_put_with_retry("/upload/resource.cfg", b"cfg", retries=3, delay=0.01)
+                    self.assertEqual(calls["n"], 2)
+                    blog = (Path(tmp) / "ad1" / "boot.log").read_text(encoding="utf-8")
+                    self.assertIn("attempt 1/3 failed", blog)
+                finally:
+                    r.stop()
+            finally:
+                fabric.stop()
+
     def test_runtime_state_updates_on_callback(self) -> None:
         import json
         from ensp_linux.vm import LabManager

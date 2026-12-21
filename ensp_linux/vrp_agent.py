@@ -356,6 +356,7 @@ class QemuVrpRunner:
         self.last_error = ""
         self._allocate_ports()
         self._set_state("booting")
+        self._append_boot_log(f"start model={self.model.model} com2={self.com2_port} ftp={self.ftp_port} ctrl={self.control_port} con={self.console_port}/{self._internal_con_port}")
 
         overlay = self._ensure_overlay()
         self._endpoints = []
@@ -421,38 +422,81 @@ class QemuVrpRunner:
         )
         self._thread.start()
 
+    def _append_boot_log(self, msg: str) -> None:
+        try:
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(self.work_dir / "boot.log", "a", encoding="utf-8") as fh:
+                fh.write(f"[{ts}] {msg}\n")
+        except OSError:
+            pass
+
+    def _ftp_put_with_retry(
+        self,
+        remote_name: str,
+        payload: bytes,
+        *,
+        retries: int = 3,
+        delay: float = 1.0,
+    ) -> None:
+        last_exc: Exception | None = None
+        for attempt in range(1, retries + 1):
+            if self._stop_event.is_set():
+                return
+            try:
+                _ftp_active_put("127.0.0.1", self.ftp_port, remote_name, payload, timeout=15.0)
+                return
+            except Exception as exc:
+                last_exc = exc
+                self._append_boot_log(f"ftp put {remote_name} attempt {attempt}/{retries} failed: {exc}")
+                if attempt < retries:
+                    time.sleep(delay)
+        if last_exc is not None:
+            raise last_exc
+
     def _bootstrap_sequence(self) -> None:
         try:
             # 1. Wait for COM2 4-byte challenge key from agentd and send 55-byte response
-            key4 = self._handshake_com2(timeout=45.0)
+            self._handshake_com2(timeout=75.0)
             if self._stop_event.is_set():
                 return
 
             # 2. Wait for bftpd TCP 21 and upload resource.cfg (and optional vrpcfg.zip)
             res_cfg = _build_resource_cfg(self.model, self._endpoints, mac=self.mac).encode("ascii")
-            self._wait_tcp_ready(self.ftp_port, timeout=30.0)
+            self._wait_tcp_ready(self.ftp_port, timeout=60.0)
             if self._stop_event.is_set():
                 return
-            _ftp_active_put("127.0.0.1", self.ftp_port, "/upload/resource.cfg", res_cfg)
+            self._ftp_put_with_retry("/upload/resource.cfg", res_cfg)
 
             # Check for saved startup config (vrpcfg.zip / vrpcfg.cfg)
             local_vrp = self.work_dir / "vrpcfg.zip"
             cfg_src = Path(self.startup_cfg_path) if self.startup_cfg_path else local_vrp
             if cfg_src.exists() and cfg_src.is_file():
-                _ftp_active_put("127.0.0.1", self.ftp_port, f"/upload/{cfg_src.name}", cfg_src.read_bytes())
+                self._ftp_put_with_retry(f"/upload/{cfg_src.name}", cfg_src.read_bytes())
 
             # 3. Connect to agentd control TCP 56789, exchange entry/start 44-byte messages
             #    and KEEP control socket open (closing it tells agentd to exit!)
-            self._handshake_control(timeout=45.0)
+            self._handshake_control(timeout=75.0)
             if self._stop_event.is_set():
                 return
 
             # 4. Wait until VRP CLI TCP 40000 actually accepts and stays open inside guest
-            self._wait_console_ready(timeout=60.0)
+            self._wait_console_ready(timeout=90.0)
             if not self._stop_event.is_set():
+                self._append_boot_log("running (console ready)")
                 self._set_state("running")
         except Exception as exc:
-            self.last_error = str(exc)
+            err = str(exc)
+            qlog = self.work_dir / "qemu.log"
+            if qlog.exists():
+                try:
+                    tail = qlog.read_text(encoding="utf-8", errors="replace").strip()
+                    if tail:
+                        err = f"{err} | {tail.splitlines()[-1][:160]}"
+                except OSError:
+                    pass
+            self.last_error = err
+            self._append_boot_log(f"ERROR: {err}")
             if not self._stop_event.is_set():
                 if self._console_proxy is not None:
                     self._console_proxy.stop()

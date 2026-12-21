@@ -2,6 +2,20 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.2] - 2026-12-21
+
+### Added
+- **启动日志持久化**：`QemuVrpRunner` 新增追加写入的 `boot.log`（记录启动参数、重试信息、运行就绪及失败原因与 `qemu.log` 末尾输出），重启设备不再丢失上次失败现场。
+- **GUI 异步错误可见性**：设备异步启动失败进入 `error` 状态时，底部状态栏与设备右键菜单头部会直接显示 `last_error` 详情。
+
+### Changed
+- **高并发冷启动容错**：`QemuVrpRunner` 为 FTP 上传新增自动重试（3 次，超时 15s），适当放宽 COM2 / FTP / Control / Console 超时，并在 `Start All` 中为非原生虚拟机增加 0.35s 错峰启动间隔以减轻 CPU 争抢。
+
+### Tests
+- 新增 `test_qemu_boot_log_and_ftp_retry` 及 GUI 异步错误状态栏展示断言（共 18 项全部通过）。
+
+---
+
 ## [0.2.1] - 2026-12-21
 
 ### Fixed
