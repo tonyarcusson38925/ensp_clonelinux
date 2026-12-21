@@ -2,6 +2,16 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.3] - 2026-12-21
+
+### Fixed
+- **COM2 静态配置 55 字节分帧竞态（根治 `R2` / `R4` FTP 超时）**：从实机 `R2`、`R4` 的 `com1.log` 定位出 `agentd` 在 COM2 首轮读取 28 字节 `buf1` 的循环未减去已读字节数（出现 `17 + 16 = 33`、`12 + 28 = 40` 越界吞入 27 字节 `buf2`），导致配置损坏且 `bftpd` 永不启动。现新增 `QemuVrpRunner._send_com2_framed()`：启用 `TCP_NODELAY`，先发前 28 字节并等待 `com1.log` 中 `Read data buf` 累计达到 28 字节后，再发送剩余 27 字节，彻底杜绝两帧串读。
+
+### Tests
+- 新增 `test_com2_framed_send_splits_28_and_27`，并使用 4 台并发启动的 `AR2220` / `AR3260` 真机验证通过。
+
+---
+
 ## [0.2.2] - 2026-12-21
 
 ### Added

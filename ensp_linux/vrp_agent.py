@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import socket
 import struct
@@ -537,11 +538,46 @@ class QemuVrpRunner:
                                 "255.255.255.0",
                                 self.node_id,
                             )
-                            s.sendall(pkt)
+                            self._send_com2_framed(s, pkt)
                             return key4
             except OSError:
                 time.sleep(0.2)
         raise TimeoutError("Timed out waiting for COM2 handshake key from agentd")
+
+    def _send_com2_framed(self, sock: socket.socket, pkt: bytes) -> None:
+        """Send 55-byte COM2 static config as 28-byte + 27-byte frames.
+
+        agentd's first serial read loop omits subtracting already-read bytes from
+        the 28-byte length argument; sending all 55 bytes at once lets a partial
+        UART read over-consume into the 27-byte second frame and corrupt config.
+        """
+        assert len(pkt) == 55
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        com1_log = self.work_dir / "com1.log"
+        start_off = com1_log.stat().st_size if com1_log.exists() else 0
+        sock.sendall(pkt[:28])
+
+        deadline = time.monotonic() + 5.0
+        read1_total = 0
+        while time.monotonic() < deadline and not self._stop_event.is_set():
+            if com1_log.exists():
+                try:
+                    with open(com1_log, "r", encoding="utf-8", errors="replace") as fh:
+                        fh.seek(start_off)
+                        chunk = fh.read()
+                    read1_total = sum(int(m) for m in re.findall(r"Read data buf (\d+)\.", chunk))
+                    if read1_total >= 28:
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.05)
+
+        if read1_total < 28:
+            self._append_boot_log(f"com2 frame1 wait fallback (read1_total={read1_total})")
+        sock.sendall(pkt[28:])
 
     def _wait_tcp_ready(self, port: int, timeout: float) -> None:
         deadline = time.monotonic() + timeout

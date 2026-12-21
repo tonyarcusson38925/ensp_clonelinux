@@ -439,6 +439,46 @@ class TestWineSwitchHelpers(unittest.TestCase):
             finally:
                 fabric.stop()
 
+    def test_com2_framed_send_splits_28_and_27(self) -> None:
+        import threading
+        import time
+        from unittest import mock
+        from ensp_linux.vrp_agent import QemuVrpRunner, _build_static_config_packet
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fabric = NetFabric()
+            try:
+                wdir = Path(tmp) / "r2"
+                wdir.mkdir(parents=True)
+                com1 = wdir / "com1.log"
+                com1.write_text("", encoding="utf-8")
+                r = QemuVrpRunner("id-r2", "R2", resolve_model("AR2220"), Path("dummy.qcow2"), wdir, fabric)
+                try:
+                    pkt = _build_static_config_packet(b"\x01\x02\x03\x04", 56000, "10.0.2.15", "255.255.255.0", "id-r2")
+                    sent: list[bytes] = []
+                    fake_sock = mock.MagicMock()
+
+                    def _record(chunk: bytes) -> None:
+                        sent.append(chunk)
+                        if len(sent) == 1:
+                            def _writer() -> None:
+                                time.sleep(0.05)
+                                com1.write_text("2026-12-21 - Read data buf 12.\r\n", encoding="utf-8")
+                                time.sleep(0.05)
+                                with open(com1, "a", encoding="utf-8") as fh:
+                                    fh.write("2026-12-21 - Read data buf 16.\r\n")
+                            threading.Thread(target=_writer, daemon=True).start()
+
+                    fake_sock.sendall.side_effect = _record
+                    r._send_com2_framed(fake_sock, pkt)
+                    self.assertEqual(len(sent), 2)
+                    self.assertEqual(sent[0], pkt[:28])
+                    self.assertEqual(sent[1], pkt[28:])
+                finally:
+                    r.stop()
+            finally:
+                fabric.stop()
+
     def test_runtime_state_updates_on_callback(self) -> None:
         import json
         from ensp_linux.vm import LabManager
