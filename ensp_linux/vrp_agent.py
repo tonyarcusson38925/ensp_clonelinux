@@ -10,7 +10,7 @@ from typing import Callable
 
 from .console_bridge import TcpConsoleProxy
 from .models import DeviceModel, InterfaceDef
-from .net_fabric import NetFabric, PortEndpoint, alloc_free_tcp_port
+from .net_fabric import NetFabric, PortEndpoint, alloc_free_tcp_port, release_tcp_port
 
 
 def _build_static_config_packet(
@@ -243,11 +243,16 @@ class QemuVrpRunner:
         self.work_dir = work_dir
         self.fabric = fabric
         self.mac = mac
-        self.console_port = console_port or alloc_free_tcp_port()
-        self._internal_con_port = alloc_free_tcp_port()
-        self.control_port = control_port or alloc_free_tcp_port()
-        self.ftp_port = ftp_port or alloc_free_tcp_port()
-        self.com2_port = alloc_free_tcp_port()
+        self._fixed_console_port = console_port
+        self._fixed_control_port = control_port
+        self._fixed_ftp_port = ftp_port
+        self.console_port = 0
+        self._internal_con_port = 0
+        self.control_port = 0
+        self.ftp_port = 0
+        self.com2_port = 0
+        self._owned_tcp_ports: set[int] = set()
+        self._allocate_ports()
         self.media_port = 56000
         self.startup_cfg_path = startup_cfg_path
         self.on_state = on_state
@@ -260,6 +265,59 @@ class QemuVrpRunner:
         self._thread: threading.Thread | None = None
         self._endpoints: list[tuple[InterfaceDef, PortEndpoint]] = []
         self.last_error: str = ""
+
+    def _allocate_ports(self) -> None:
+        if self.console_port == 0:
+            if self._fixed_console_port:
+                self.console_port = self._fixed_console_port
+            else:
+                self.console_port = alloc_free_tcp_port()
+                self._owned_tcp_ports.add(self.console_port)
+        if self._internal_con_port == 0:
+            self._internal_con_port = alloc_free_tcp_port()
+            self._owned_tcp_ports.add(self._internal_con_port)
+        if self.control_port == 0:
+            if self._fixed_control_port:
+                self.control_port = self._fixed_control_port
+            else:
+                self.control_port = alloc_free_tcp_port()
+                self._owned_tcp_ports.add(self.control_port)
+        if self.ftp_port == 0:
+            if self._fixed_ftp_port:
+                self.ftp_port = self._fixed_ftp_port
+            else:
+                self.ftp_port = alloc_free_tcp_port()
+                self._owned_tcp_ports.add(self.ftp_port)
+        if self.com2_port == 0:
+            self.com2_port = alloc_free_tcp_port()
+            self._owned_tcp_ports.add(self.com2_port)
+
+    def _release_ports(self) -> None:
+        for p in list(self._owned_tcp_ports):
+            release_tcp_port(p)
+        self._owned_tcp_ports.clear()
+        if not self._fixed_console_port:
+            self.console_port = 0
+        self._internal_con_port = 0
+        if not self._fixed_control_port:
+            self.control_port = 0
+        if not self._fixed_ftp_port:
+            self.ftp_port = 0
+        self.com2_port = 0
+
+    def _terminate_proc(self) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=4.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
 
     def _set_state(self, st: str) -> None:
         self.state = st
@@ -296,6 +354,7 @@ class QemuVrpRunner:
             return
         self._stop_event.clear()
         self.last_error = ""
+        self._allocate_ports()
         self._set_state("booting")
 
         overlay = self._ensure_overlay()
@@ -395,7 +454,18 @@ class QemuVrpRunner:
         except Exception as exc:
             self.last_error = str(exc)
             if not self._stop_event.is_set():
-                self._set_state("error" if self.proc and self.proc.poll() is not None else "stopped")
+                if self._console_proxy is not None:
+                    self._console_proxy.stop()
+                    self._console_proxy = None
+                if self._ctrl_sock is not None:
+                    try:
+                        self._ctrl_sock.close()
+                    except OSError:
+                        pass
+                    self._ctrl_sock = None
+                self._terminate_proc()
+                self._release_ports()
+                self._set_state("error")
 
     def _handshake_com2(self, timeout: float) -> bytes:
         deadline = time.monotonic() + timeout
@@ -601,18 +671,8 @@ class QemuVrpRunner:
             except OSError:
                 pass
             self._ctrl_sock = None
-        proc = self.proc
-        self.proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=4.0)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
+        self._terminate_proc()
+        self._release_ports()
         self._set_state("stopped")
 
     def is_alive(self) -> bool:

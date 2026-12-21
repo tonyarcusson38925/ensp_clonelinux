@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from .models import DeviceModel
-from .net_fabric import NetFabric, alloc_free_tcp_port
+from .net_fabric import NetFabric, alloc_free_tcp_port, release_tcp_port
 
 
 def _mac_bytes(mac: str) -> bytes:
@@ -80,7 +80,9 @@ class NativeHost:
         self.fabric = fabric
         self.mac = normalize_mac(mac) if mac else "00:e0:fc:aa:00:01"
         self.mac_bytes = _mac_bytes(self.mac)
+        self._fixed_console_port = console_port
         self.console_port = console_port or alloc_free_tcp_port()
+        self._owns_console_port = console_port == 0
         self.on_state = on_state
         self.if_name = model.interfaces[0].name
 
@@ -111,6 +113,9 @@ class NativeHost:
             return
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._load_cfg()
+        if self.console_port == 0:
+            self.console_port = alloc_free_tcp_port()
+            self._owns_console_port = True
         self._running = True
         self.fabric.register_callback_port(self.node_id, self.if_name, self.on_frame)
         self._srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -129,6 +134,9 @@ class NativeHost:
             except OSError:
                 pass
             self._srv_sock = None
+        if self._owns_console_port and self.console_port:
+            release_tcp_port(self.console_port)
+            self.console_port = 0
         self._set_state("stopped")
 
     def is_alive(self) -> bool:

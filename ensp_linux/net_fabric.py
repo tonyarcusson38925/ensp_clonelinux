@@ -10,16 +10,79 @@ from typing import Callable
 log = logging.getLogger(__name__)
 
 
+_PORT_LOCK = threading.Lock()
+_RESERVED_UDP_PORTS: set[int] = set()
+_RESERVED_TCP_PORTS: set[int] = set()
+
+
+def reserve_tcp_port(port: int) -> bool:
+    if port <= 0:
+        return False
+    with _PORT_LOCK:
+        if port in _RESERVED_TCP_PORTS:
+            return False
+        _RESERVED_TCP_PORTS.add(port)
+        return True
+
+
+def release_tcp_port(port: int) -> None:
+    if port <= 0:
+        return
+    with _PORT_LOCK:
+        _RESERVED_TCP_PORTS.discard(port)
+
+
+def release_udp_port(port: int) -> None:
+    if port <= 0:
+        return
+    with _PORT_LOCK:
+        _RESERVED_UDP_PORTS.discard(port)
+
+
 def alloc_free_udp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+    """Allocate a free localhost UDP port reserved across this process until released."""
+    held: list[socket.socket] = []
+    try:
+        for _ in range(128):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+            with _PORT_LOCK:
+                if port not in _RESERVED_UDP_PORTS:
+                    _RESERVED_UDP_PORTS.add(port)
+                    s.close()
+                    return port
+            held.append(s)
+        raise RuntimeError("Failed to allocate unique free UDP port")
+    finally:
+        for s in held:
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 def alloc_free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+    """Allocate a free localhost TCP port reserved across this process until released."""
+    held: list[socket.socket] = []
+    try:
+        for _ in range(128):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+            with _PORT_LOCK:
+                if port not in _RESERVED_TCP_PORTS:
+                    _RESERVED_TCP_PORTS.add(port)
+                    s.close()
+                    return port
+            held.append(s)
+        raise RuntimeError("Failed to allocate unique free TCP port")
+    finally:
+        for s in held:
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 class PcapWriter:
@@ -82,6 +145,7 @@ class NetFabric:
         self._running = False
         self._threads: list[threading.Thread] = []
         self._captures: dict[str, PcapWriter] = {}
+        self._owned_udp_ports: set[int] = set()
 
     def start(self) -> None:
         with self._lock:
@@ -95,9 +159,13 @@ class NetFabric:
             eps = list(self._endpoints.values())
             caps = list(self._captures.values())
             send_sock = self._udp_send_sock
+            owned_udp = list(self._owned_udp_ports)
             self._udp_send_sock = None
             self._endpoints.clear()
             self._captures.clear()
+            self._owned_udp_ports.clear()
+        for p in owned_udp:
+            release_udp_port(p)
         for ep in eps:
             if ep.udp_rx_sock is not None:
                 try:
@@ -145,10 +213,13 @@ class NetFabric:
         sock.bind(("127.0.0.1", udp_rx_port or 0))
         sock.settimeout(0.3)
         rx_port = int(sock.getsockname()[1])
+        owns_tx = udp_tx_port is None
         tx_port = int(udp_tx_port) if udp_tx_port else alloc_free_udp_port()
 
         key = (node_id, if_name)
         with self._lock:
+            if owns_tx:
+                self._owned_udp_ports.add(tx_port)
             ep = self._endpoints.get(key)
             if ep is None:
                 ep = PortEndpoint(

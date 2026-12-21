@@ -14,7 +14,15 @@ from pathlib import Path
 from typing import Callable
 
 from .models import DeviceModel
-from .net_fabric import NetFabric, PortEndpoint, alloc_free_tcp_port, alloc_free_udp_port
+from .net_fabric import (
+    NetFabric,
+    PortEndpoint,
+    alloc_free_tcp_port,
+    alloc_free_udp_port,
+    release_tcp_port,
+    release_udp_port,
+    reserve_tcp_port,
+)
 
 _WINPCAP_EXPORTS = (
     "PacketAllocatePacket",
@@ -100,17 +108,19 @@ def release_winsock_offset(off: int) -> None:
 
 
 def alloc_free_tcp_port_range(low: int, high: int) -> int:
-    """Allocate a free TCP port inside [low, high]."""
+    """Allocate a free TCP port inside [low, high], reserved across this process until released."""
     span = high - low + 1
     start = int.from_bytes(os.urandom(2), "little") % span
     for i in range(span):
         port = low + ((start + i) % span)
+        if not reserve_tcp_port(port):
+            continue
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.bind(("127.0.0.1", port))
             return port
         except OSError:
-            pass
+            release_tcp_port(port)
         finally:
             sock.close()
     raise RuntimeError(f"No free TCP port in range [{low}, {high}]")
@@ -548,6 +558,7 @@ class _BaseWineVrpRunner:
         self.work_dir = work_dir
         self.fabric = fabric
         self.mac = mac
+        self._owns_console_port = console_port == 0
         self.console_port = console_port or alloc_free_tcp_port()
         self.on_state = on_state
         self.state = "stopped"
@@ -579,6 +590,9 @@ class _BaseWineVrpRunner:
 
     def _bind_console_server(self) -> None:
         """Bind external console proxy socket before process launch so clients do not hit ECONNREFUSED."""
+        if self.console_port == 0:
+            self.console_port = alloc_free_tcp_port()
+            self._owns_console_port = True
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", self.console_port))
@@ -825,6 +839,15 @@ class _BaseWineVrpRunner:
             if t.is_alive():
                 t.join(timeout=1.5)
         self._threads.clear()
+        if self._internal_con_port:
+            release_tcp_port(self._internal_con_port)
+            self._internal_con_port = 0
+        if self._owns_console_port and self.console_port:
+            release_tcp_port(self.console_port)
+            self.console_port = 0
+        if self._server_port:
+            release_udp_port(self._server_port)
+            self._server_port = 0
         self._set_state("stopped")
 
 
@@ -1025,6 +1048,8 @@ class WineSwitchRunner(_BaseWineVrpRunner):
         self._terminate_proc()
         release_winsock_offset(self._winsock_offset)
         self._winsock_offset = 0
+        for _, sw_lport, _, _, _ in self._port_entries:
+            release_udp_port(sw_lport)
         port_socks = [py_sock for _, _, py_sock, _, _ in self._port_entries]
         self._port_entries.clear()
         self._cleanup_runtime(extra_socks=port_socks)

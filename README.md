@@ -30,13 +30,14 @@
 
 - **真实路由器与无线控制器/AP（QEMU/KVM）**：基于逆向还原的 `agentd` COM2 / FTP / TCP `56789` / TCP `40000` / UDP 数据面协议，以 `qemu-system-i386 -enable-kvm` 直接启动原版 VRP 镜像，并通过宿主机 `TcpConsoleProxy` 实现控制台多连接复用与断线重连。
 - **真实交换机与防火墙（32 位 Wine）**：在隔离工作目录中通过 `wine32`（`WINEARCH=win32`）运行原版 `eNSP_Switch.exe`（`S3700` / `S5700`）与 `eNSP_Firewall.exe`（`USG5500` 及 `P1`/`P2` vCPU 子进程），内置运行时内存与 DWARF/socket 兼容性补丁、纯 Python 构造的 `packet.dll` 桩库、以及跨实例不冲突的动态 `SetWinSockOffset` 端口分配。
-- **原生虚拟终端与二层桥接**：内置 `PC`、`Server`、`Hub`、`Cloud` 原生节点与用户态以太网交换矩阵 `NetFabric`，支持 ARP/IPv4/ICMP 协议栈与 `.pcap` 抓包。
+- **原生虚拟终端与二层桥接**：内置 `PC`、`Server`、`Hub`、`Cloud` 原生节点与用户态以太网交换矩阵 `NetFabric`，支持 ARP/IPv4/ICMP/`tracert` 协议栈与 `.pcap` 抓包。
 - **GTK4 + VTE 3.91 可视化工作台**：
   - 左侧紧凑方形设备面板，支持**拖放放置**与单击添加；
   - 参照原版 eNSP 的**指针 / 网线 / 注释**工具与设备接口选择菜单、虚线连线预览；
-  - 双击或右键打开**独立 TTY 终端窗口**（已适配 VRP `0x08` 退格键）；
-  - 画布设备与链路右键菜单（启停、连线、抓包、删除）及多行文字注释增改删；
-  - 完整支持原版 `.topo` 导入/导出（40 个官方示例拓扑节点、连线与注释坐标已全量校验）及中英文实时切换。
+  - 双击 `PC` / `Server` 打开**图形化配置窗口**（主机名、IPv4/掩码/网关/MAC 热更新、清除 IP、异步 `Ping` / `Tracert` 与快捷 `ipconfig`/`arp`）；双击网络设备打开**独立 TTY 终端窗口**（已适配 VRP `0x08` 退格键）；
+  - 支持未保存标记（`*`）与放弃确认、`Ctrl+S/O/N` 快捷键、鼠标中心缩放、后台异步启动设备；
+  - 画布设备与链路右键菜单（配置、启停、连线、抓包、删除）及多行文字注释增改删；
+  - 完整支持原版 `.topo` 导入/导出（40 个官方示例拓扑节点、连线与注释坐标已全量校验，且导出 `.topo` 保留节点 `settings`）及中英文实时切换。
 
 ### 支持设备列表
 
@@ -128,13 +129,14 @@ python3 -m unittest discover -s tests -v
 
 - **Real VRP Routers & WLAN (QEMU/KVM)**: Boots `AR1220`–`AR3260` and WLAN images directly with `qemu-system-i386 -enable-kvm` using the reverse-engineered `agentd` COM2 / FTP / TCP `56789` / TCP `40000` / UDP dataplane protocol, fronted by a host-side `TcpConsoleProxy` so early console connections never race VM boot readiness.
 - **Real VRP Switches & Firewall (32-bit Wine)**: Runs `eNSP_Switch.exe` (`S3700` / `S5700`) and `eNSP_Firewall.exe` (`USG5500` with `P1`/`P2` vCPU child processes) under 32-bit `wine32` (`WINEARCH=win32`), featuring runtime PE compatibility patches, a pure-Python stub `packet.dll`, and dynamic `SetWinSockOffset` port isolation for running multiple switches and firewalls concurrently.
-- **Native Hosts & Ethernet Fabric**: Userspace `NetFabric` L2 switching with `.pcap` packet capture plus native `PC`, `Server`, `Hub`, and `Cloud` nodes.
+- **Native Hosts & Ethernet Fabric**: Userspace `NetFabric` L2 switching with `.pcap` packet capture plus native `PC`, `Server`, `Hub`, and `Cloud` nodes supporting ARP/IPv4/ICMP/`tracert`.
 - **GTK4 + VTE 3.91 Visual Workbench**:
   - Compact square device palette supporting both **drag-and-drop** and click-to-place;
   - eNSP-style **Select / Copper Cable / Note** tools with per-device port menus and rubber-band preview;
-  - Standalone **TTY terminal windows** per device (configured with `ASCII_BACKSPACE` for VRP compatibility);
-  - Context menus on canvas nodes and links (start, stop, connect, capture, delete) and editable multi-line text annotations;
-  - Bilingual **English / 简体中文** UI and full `.topo` XML import/export (verified across all 40 official example topologies).
+  - Double-click `PC` / `Server` to open the **graphical configuration dialog** (live hostname, IPv4/mask/gateway/MAC editing, Clear IP, async `Ping` / `Tracert`, quick `ipconfig`/`arp`); double-click network devices for standalone **TTY terminal windows** (configured with `ASCII_BACKSPACE` for VRP compatibility);
+  - Unsaved-changes guard (`*`), `Ctrl+S/O/N` shortcuts, mouse-anchored zooming, and background async startup for QEMU/Wine nodes;
+  - Context menus on canvas nodes and links (configure, start, stop, connect, capture, delete) and editable multi-line text annotations;
+  - Bilingual **English / 简体中文** UI (including live updates on open config dialogs) and full `.topo` XML import/export (verified across all 40 official example topologies, preserving node `settings`).
 
 ### Supported Models
 

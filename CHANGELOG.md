@@ -2,6 +2,20 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.1] - 2026-12-21
+
+### Fixed
+- **并发启动随机端口碰撞**：在 `net_fabric.py` 中增加线程安全的进程级 TCP/UDP 端口预留表（`reserve_tcp_port` / `release_tcp_port` / `release_udp_port`），`alloc_free_tcp_port()`、`alloc_free_udp_port()` 及 `alloc_free_tcp_port_range()` 均避免重复分配已预留端口，并在 `NetFabric`、`QemuVrpRunner`、`NativeHost`、`WineSwitchRunner`、`WineFirewallRunner` 停止时统一释放，修复多台 QEMU/WLAN 设备并发启动时 `Address already in use`（实机 `AP2030DN` 撞端口）的问题。
+- **QEMU 握手超时残留孤儿进程**：`QemuVrpRunner._bootstrap_sequence()` 在启动握手异常时改为终止子进程、释放端口、关闭控制台代理，并将状态正确标记为 `"error"`。
+
+### Changed
+- 更新 `models.py` 中 `PC` / `Server` 设备描述与 [README.md](README.md) 中英文特性说明，与 `v0.2.x` 实际功能对齐。
+
+### Tests
+- 新增 `test_concurrent_port_reservation_no_collision`，验证多端口并发分配与多台 `QemuVrpRunner` 端口互不重叠及 `stop()` 回收（共 17 项全部通过）。
+
+---
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

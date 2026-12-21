@@ -362,6 +362,50 @@ class TestWineSwitchHelpers(unittest.TestCase):
             release_winsock_offset(o1)
             release_winsock_offset(o2)
 
+    def test_concurrent_port_reservation_no_collision(self) -> None:
+        from ensp_linux.net_fabric import (
+            alloc_free_tcp_port,
+            alloc_free_udp_port,
+            release_tcp_port,
+            release_udp_port,
+        )
+        from ensp_linux.vrp_agent import QemuVrpRunner
+        from ensp_linux.wine_switch import alloc_free_tcp_port_range
+
+        tcp_ports: list[int] = []
+        udp_ports: list[int] = []
+        try:
+            for _ in range(32):
+                tcp_ports.append(alloc_free_tcp_port())
+                udp_ports.append(alloc_free_udp_port())
+            ranged = alloc_free_tcp_port_range(14000, 19999)
+            tcp_ports.append(ranged)
+            self.assertEqual(len(tcp_ports), len(set(tcp_ports)))
+            self.assertEqual(len(udp_ports), len(set(udp_ports)))
+
+            # Multiple QEMU runners created concurrently get strictly distinct ports
+            fabric = NetFabric()
+            try:
+                m = resolve_model("AP2030DN")
+                runners = [
+                    QemuVrpRunner(f"id-{i}", f"AP{i}", m, Path("dummy.qcow2"), Path("/tmp/unused"), fabric)
+                    for i in range(4)
+                ]
+                all_r_ports = []
+                for r in runners:
+                    all_r_ports.extend([r.console_port, r._internal_con_port, r.control_port, r.ftp_port, r.com2_port])
+                self.assertEqual(len(all_r_ports), len(set(all_r_ports)))
+                for r in runners:
+                    r.stop()
+                    self.assertEqual(len(r._owned_tcp_ports), 0)
+            finally:
+                fabric.stop()
+        finally:
+            for p in tcp_ports:
+                release_tcp_port(p)
+            for p in udp_ports:
+                release_udp_port(p)
+
     def test_runtime_state_updates_on_callback(self) -> None:
         import json
         from ensp_linux.vm import LabManager

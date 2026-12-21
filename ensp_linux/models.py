@@ -266,7 +266,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         device_type_id=201,
         icon_file="pc.svg",
         default_prefix="PC",
-        description="Virtual PC Host (IPv4/ARP/ICMP/DHCP)",
+        description="Virtual PC Host (IPv4/ARP/ICMP/tracert, GUI config)",
         interfaces=(InterfaceDef(name="Ethernet0/0/1", short="E0/0/1", slot_index=0),),
     ),
     "Server": DeviceModel(
@@ -278,7 +278,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         device_type_id=202,
         icon_file="server.svg",
         default_prefix="Server",
-        description="Virtual Server (HTTP/FTP/DNS + IPv4)",
+        description="Virtual Server (IPv4/ARP/ICMP/tracert, GUI config)",
         interfaces=(InterfaceDef(name="Ethernet0/0/1", short="E0/0/1", slot_index=0),),
     ),
     "Hub": DeviceModel(
