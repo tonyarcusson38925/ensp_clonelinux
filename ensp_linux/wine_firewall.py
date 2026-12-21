@@ -89,6 +89,7 @@ class WineFirewallRunner(_BaseWineVrpRunner):
         fabric: NetFabric,
         mac: str = "00:e0:fc:00:03:01",
         console_port: int = 0,
+        startup_cfg_path: str = "",
         on_state: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(
@@ -100,6 +101,7 @@ class WineFirewallRunner(_BaseWineVrpRunner):
             fabric=fabric,
             mac=mac,
             console_port=console_port,
+            startup_cfg_path=startup_cfg_path,
             on_state=on_state,
         )
         self._winsock_offset = 0

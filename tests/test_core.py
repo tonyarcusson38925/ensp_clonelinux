@@ -479,6 +479,48 @@ class TestWineSwitchHelpers(unittest.TestCase):
             finally:
                 fabric.stop()
 
+    def test_startup_cfg_command_extraction_and_marker(self) -> None:
+        import zipfile
+        from ensp_linux.startup_cfg import (
+            extract_vrp_commands,
+            load_startup_cfg_text,
+            mark_applied,
+            needs_apply,
+        )
+
+        cfg = """#
+sysname Demo-R1
+#
+interface Ethernet0/0/8
+ ip address 10.88.10.1 255.255.255.0
+#
+ospf 1 router-id 1.1.1.1
+ area 0.0.0.0
+  network 10.88.10.0 0.0.0.255
+#
+interface Vlanif12
+ ip address 10.88.12.1 255.255.255.0
+return
+"""
+        cmds = extract_vrp_commands(cfg)
+        self.assertEqual(cmds[0], "system-view")
+        self.assertIn("sysname Demo-R1", cmds)
+        self.assertIn("network 10.88.10.0 0.0.0.255", cmds)
+        # Transitioning from indented sub-view back to top-level emits return + system-view
+        idx_v12 = cmds.index("interface Vlanif12")
+        self.assertEqual(cmds[idx_v12 - 2 : idx_v12], ["return", "system-view"])
+        self.assertEqual(cmds[-1], "return")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p_zip = Path(tmp) / "vrpcfg.zip"
+            with zipfile.ZipFile(p_zip, "w") as zf:
+                zf.writestr("vrpcfg.cfg", cfg.encode("utf-8"))
+            self.assertIn("sysname Demo-R1", load_startup_cfg_text(p_zip))
+            wdir = Path(tmp) / "node"
+            self.assertTrue(needs_apply(wdir, p_zip))
+            mark_applied(wdir, p_zip)
+            self.assertFalse(needs_apply(wdir, p_zip))
+
     def test_runtime_state_updates_on_callback(self) -> None:
         import json
         from ensp_linux.vm import LabManager

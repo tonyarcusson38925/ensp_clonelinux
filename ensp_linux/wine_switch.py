@@ -23,6 +23,7 @@ from .net_fabric import (
     release_udp_port,
     reserve_tcp_port,
 )
+from .startup_cfg import apply_startup_cfg_over_console, needs_apply
 
 _WINPCAP_EXPORTS = (
     "PacketAllocatePacket",
@@ -549,6 +550,7 @@ class _BaseWineVrpRunner:
         fabric: NetFabric,
         mac: str = "00:e0:fc:00:02:01",
         console_port: int = 0,
+        startup_cfg_path: str = "",
         on_state: Callable[[str], None] | None = None,
     ) -> None:
         self.node_id = node_id
@@ -560,8 +562,10 @@ class _BaseWineVrpRunner:
         self.mac = mac
         self._owns_console_port = console_port == 0
         self.console_port = console_port or alloc_free_tcp_port()
+        self.startup_cfg_path = startup_cfg_path
         self.on_state = on_state
         self.state = "stopped"
+        self._cfg_applying = False
 
         self.proc: subprocess.Popen | None = None
         self._running = False
@@ -775,8 +779,27 @@ class _BaseWineVrpRunner:
                             sock.sendall(b"\r\n")
                         except OSError:
                             pass
-                    if self.state == "booting" and any(p in tail for p in self._ready_prompts):
-                        self._set_state("running")
+                    if self.state == "booting" and not self._cfg_applying and any(p in tail for p in self._ready_prompts):
+                        if self.startup_cfg_path and needs_apply(self.work_dir, self.startup_cfg_path):
+                            self._cfg_applying = True
+
+                            def _apply_cfg() -> None:
+                                try:
+                                    apply_startup_cfg_over_console(
+                                        self.console_port,
+                                        self.startup_cfg_path,
+                                        self.work_dir,
+                                        node_name=self.node_name,
+                                        stop_check=lambda: not self._running,
+                                    )
+                                finally:
+                                    self._cfg_applying = False
+                                    if self._running:
+                                        self._set_state("running")
+
+                            threading.Thread(target=_apply_cfg, daemon=True, name=f"wine-cfg-{self.node_id}").start()
+                        else:
+                            self._set_state("running")
                 else:
                     try:
                         chunk = sock.recv(4096)
@@ -865,6 +888,7 @@ class WineSwitchRunner(_BaseWineVrpRunner):
         fabric: NetFabric,
         mac: str = "00:e0:fc:00:02:01",
         console_port: int = 0,
+        startup_cfg_path: str = "",
         on_state: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(
@@ -876,6 +900,7 @@ class WineSwitchRunner(_BaseWineVrpRunner):
             fabric=fabric,
             mac=mac,
             console_port=console_port,
+            startup_cfg_path=startup_cfg_path,
             on_state=on_state,
         )
         self._port_entries: list[tuple[str, int, socket.socket, PortEndpoint, bool]] = []

@@ -12,6 +12,7 @@ from typing import Callable
 from .console_bridge import TcpConsoleProxy
 from .models import DeviceModel, InterfaceDef
 from .net_fabric import NetFabric, PortEndpoint, alloc_free_tcp_port, release_tcp_port
+from .startup_cfg import apply_startup_cfg_over_console, needs_apply
 
 
 def _build_static_config_packet(
@@ -483,6 +484,22 @@ class QemuVrpRunner:
 
             # 4. Wait until VRP CLI TCP 40000 actually accepts and stays open inside guest
             self._wait_console_ready(timeout=90.0)
+            if self._stop_event.is_set():
+                return
+
+            # 5. Apply startup config (.cfg/.zip) via CLI once if present (FTP upload alone
+            #    may be skipped by AR_Base for minimal/plain-text vrpcfg files).
+            if self.startup_cfg_path and needs_apply(self.work_dir, self.startup_cfg_path):
+                self._append_boot_log(f"applying startup cfg: {self.startup_cfg_path}")
+                applied = apply_startup_cfg_over_console(
+                    self.console_port,
+                    self.startup_cfg_path,
+                    self.work_dir,
+                    node_name=self.node_name,
+                    stop_check=self._stop_event.is_set,
+                )
+                self._append_boot_log(f"startup cfg applied={applied}")
+
             if not self._stop_event.is_set():
                 self._append_boot_log("running (console ready)")
                 self._set_state("running")

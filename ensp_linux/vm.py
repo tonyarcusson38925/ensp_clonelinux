@@ -99,6 +99,7 @@ class LabManager:
                 fabric=self.fabric,
                 mac=node.mac or default_mac,
                 console_port=node.console_port,
+                startup_cfg_path=node.startup_cfg,
                 on_state=cb,
             )
 

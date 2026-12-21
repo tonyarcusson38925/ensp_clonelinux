@@ -2,6 +2,19 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.4] - 2026-12-21
+
+### Added
+- **全设备 `.cfg` / `vrpcfg.zip` 启动配置自动导入**：新增 [startup_cfg.py](ensp_linux/startup_cfg.py) 解析器与控制台重放器（自动识别缩进子视图并插入 `return` + `system-view`，通过 `.startup_cfg_applied.sha256` 避免重复覆盖已保存配置），并统一接入 `WineSwitchRunner`（`S3700`/`S5700`）、`WineFirewallRunner`（`USG5500`）与 `QemuVrpRunner`（`AR`/`WLAN`）。
+
+### Fixed
+- **QEMU 路由器仅上传 FTP 不一定自动应用明文/精简 `vrpcfg.zip`**：在 `QemuVrpRunner` 控制台就绪后补齐 `apply_startup_cfg_over_console()` 自动导入兜底。
+
+### Tests
+- 新增 `test_startup_cfg_command_extraction_and_marker`，并通过 `Demo-R1`（`AR2220`）和 `Demo-LSW1`（`S5700`）真机从 `.topo` 自动导入验证。
+
+---
+
 ## [0.2.3] - 2026-12-21
 
 ### Fixed
