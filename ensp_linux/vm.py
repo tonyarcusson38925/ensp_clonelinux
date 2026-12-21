@@ -1,11 +1,15 @@
+import ipaddress
 import json
+import logging
 import os
 import threading
 from pathlib import Path
 from typing import Callable
 
 from .config import ASSETS_DIR, IMAGES_DIR, PROJECTS_DIR
-from .hosts import NativeHost, NativeHubBridge
+from .hosts import NativeHost, NativeHubBridge, normalize_mac, prefix_to_mask
+
+log = logging.getLogger(__name__)
 from .net_fabric import NetFabric
 from .topology import NodeConfig, Topology
 from .vrp_agent import QemuVrpRunner
@@ -46,8 +50,8 @@ class LabManager:
             if not self._stopping_all:
                 try:
                     self._write_runtime_state()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    log.debug("Failed to write runtime state: %s", exc)
             if self.on_node_state:
                 self.on_node_state(nid, st)
 
@@ -107,6 +111,9 @@ class LabManager:
                 fabric=self.fabric,
                 mac=node.mac or "00:e0:fc:aa:00:01",
                 console_port=node.console_port,
+                ip_addr=str(node.settings.get("ip", "") or ""),
+                prefix=int(node.settings.get("prefix", 24) or 24),
+                gateway=str(node.settings.get("gateway", "") or ""),
                 on_state=cb,
             )
 
@@ -173,15 +180,139 @@ class LabManager:
                 try:
                     runner.stop()
                 except Exception:
-                    pass
+                    log.warning("Error stopping runner %s", getattr(runner, "node_name", runner), exc_info=True)
             self.runners.clear()
         self.fabric.stop()
         self._clear_runtime_state()
         self._stopping_all = False
 
+    def sync_host_settings(self) -> None:
+        """Pull latest runtime IP/MAC settings from active NativeHost runners into Topology nodes."""
+        with self._lock:
+            runners = dict(self.runners)
+        for node in self.topo.nodes:
+            r = runners.get(node.id)
+            if isinstance(r, NativeHost):
+                cfg = r.get_config()
+                node.mac = cfg["mac"]
+                node.settings = {
+                    **node.settings,
+                    "ip": cfg["ip"],
+                    "prefix": cfg["prefix"],
+                    "gateway": cfg["gateway"],
+                }
+
     def node_state(self, node_id: str) -> str:
         r = self.runners.get(node_id)
         return getattr(r, "state", "stopped") if r else "stopped"
+
+    def get_host_config(self, node_ref: str) -> dict:
+        node = self.topo.resolve_node(node_ref)
+        r = self.runners.get(node.id)
+        if isinstance(r, NativeHost):
+            cfg = r.get_config()
+            cfg["name"] = node.name
+            return cfg
+        ip = str(node.settings.get("ip", "") or "")
+        prefix = int(node.settings.get("prefix", 24) or 24)
+        gateway = str(node.settings.get("gateway", "") or "")
+        cfg_file = self.lab_dir / "nodes" / node.id / "host.json"
+        if cfg_file.exists():
+            try:
+                d = json.loads(cfg_file.read_text(encoding="utf-8"))
+                ip = str(d.get("ip", ip) or "")
+                prefix = int(d.get("prefix", prefix) or 24)
+                gateway = str(d.get("gateway", gateway) or "")
+            except Exception:
+                pass
+        return {
+            "name": node.name,
+            "ip": ip,
+            "prefix": prefix,
+            "mask": prefix_to_mask(prefix) if ip else "",
+            "gateway": gateway,
+            "mac": node.mac,
+        }
+
+    def apply_host_config(
+        self,
+        node_ref: str,
+        *,
+        name: str | None = None,
+        ip: str = "",
+        mask: str = "255.255.255.0",
+        gateway: str = "",
+        mac: str | None = None,
+    ) -> dict:
+        node = self.topo.resolve_node(node_ref)
+        if node.model_def().backend not in ("native_pc", "native_server"):
+            raise ValueError(f"Node {node.name} ({node.model}) is not a PC/Server host")
+
+        new_name = node.name
+        if name is not None:
+            cand = name.strip()
+            if not cand:
+                raise ValueError("Host name cannot be empty")
+            for other in self.topo.nodes:
+                if other.id != node.id and other.name == cand:
+                    raise ValueError(f"Host name already exists: {cand}")
+            new_name = cand
+
+        new_mac = node.mac
+        if mac is not None and mac.strip():
+            new_mac = normalize_mac(mac)
+
+        ip_s = ip.strip()
+        gw_s = gateway.strip()
+        if not ip_s:
+            if gw_s:
+                raise ValueError("Gateway requires an IP address")
+            ip_val = ""
+            prefix_val = 24
+            gw_val = ""
+        else:
+            mask_s = mask.strip() or "255.255.255.0"
+            iface = ipaddress.IPv4Interface(f"{ip_s}/{mask_s}")
+            ip_val = str(iface.ip)
+            prefix_val = iface.network.prefixlen
+            gw_val = str(ipaddress.IPv4Address(gw_s)) if gw_s else ""
+
+        node.name = new_name
+        node.mac = new_mac
+        node.settings = {
+            **node.settings,
+            "ip": ip_val,
+            "prefix": prefix_val,
+            "gateway": gw_val,
+        }
+
+        wdir = self.lab_dir / "nodes" / node.id
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "host.json").write_text(
+            json.dumps({"ip": ip_val, "prefix": prefix_val, "gateway": gw_val}, indent=2),
+            encoding="utf-8",
+        )
+
+        with self._lock:
+            r = self.runners.get(node.id)
+            if isinstance(r, NativeHost):
+                r.node_name = new_name
+                r.set_mac(new_mac)
+                if ip_val:
+                    r.configure_ip(ip_val, str(prefix_val), gw_val)
+                else:
+                    r.clear_ip()
+            if r is not None:
+                self._write_runtime_state()
+
+        return {
+            "name": new_name,
+            "ip": ip_val,
+            "prefix": prefix_val,
+            "mask": prefix_to_mask(prefix_val) if ip_val else "",
+            "gateway": gw_val,
+            "mac": new_mac,
+        }
 
     def console_port(self, node_ref: str) -> int:
         node = self.topo.resolve_node(node_ref)

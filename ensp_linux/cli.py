@@ -155,19 +155,27 @@ def _run_lab_foreground(topo_path: Path, daemonize: bool) -> int:
             sock_path.unlink(missing_ok=True)
 
     if daemonize:
+        log_path = lab_dir / "daemon.log"
         pid = os.fork()
         if pid > 0:
-            # Wait briefly for control socket
+            # Wait briefly for control socket while checking for premature child exit
             for _ in range(40):
                 if sock_path.exists():
-                    break
+                    print(f"Started lab '{topo.name}' in background (pid={pid}).")
+                    return 0
+                wpid, status = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    code = os.waitstatus_to_exitcode(status)
+                    print(f"Failed to start lab '{topo.name}' (exit={code}). See {log_path}", file=sys.stderr)
+                    return 1
                 time.sleep(0.1)
-            print(f"Started lab '{topo.name}' in background (pid={pid}).")
+            print(f"Started lab '{topo.name}' in background (pid={pid}); control socket not ready yet. See {log_path}")
             return 0
         os.setsid()
-        log_fh = open(lab_dir / "daemon.log", "ab")
+        log_fh = open(log_path, "ab")
         os.dup2(log_fh.fileno(), sys.stdout.fileno())
         os.dup2(log_fh.fileno(), sys.stderr.fileno())
+        log_fh.close()
 
     mgr = LabManager(topo, lab_dir=lab_dir)
     mgr.start_all()
@@ -198,7 +206,11 @@ def _run_lab_foreground(topo_path: Path, daemonize: bool) -> int:
                 raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
                 if not raw:
                     continue
-                req = json.loads(raw)
+                try:
+                    req = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    conn.sendall((json.dumps({"ok": False, "error": f"invalid json: {exc}"}) + "\n").encode("utf-8"))
+                    continue
                 cmd = req.get("cmd")
                 if cmd == "status":
                     resp = {"ok": True, "nodes": mgr.status_rows(), "stats": mgr.fabric.stats()}

@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
+
+## [0.2.0] - 2026-12-21
+
+### Added
+- **PC / Server 图形化配置窗口 (`HostConfigDialog`)**:
+  - 双击画布上的 `PC` / `Server` 直接打开配置对话框（右键菜单顶部亦新增 **图形化配置 / Configure (GUI)**），同时保留独立 TTY CLI 终端入口。
+  - **基础配置**：支持编辑设备名称、IPv4 地址、子网掩码（点分十进制或前缀长度）、默认网关与单播 MAC 地址，内置内联校验错误提示、**清除 IP**、启停切换及接口/对端连线状态展示，支持运行态热更新与 `node.settings` / `host.json` 双向持久化。
+  - **命令行与测试**：内置后台异步 **Ping** 与 **Tracert** 工具、`ipconfig` / `arp` 快捷查看与独立 TTY 入口。
+  - **画布展示**：配置 IP 的 `PC` / `Server` 在名称下方显示地址标签（如 `192.168.1.10/24`）。
+- **`NativeHost` 诊断与协议增强**:
+  - `_send_ipv4()` 支持自定义 `ttl`，新增 ICMP Time Exceeded (Type 11) 解析、`tracert <ip>` 命令与跨网段缺少网关时的明确错误提示。
+- **GTK4 工作台体验优化**:
+  - 新增未保存变更标记（窗口标题 `*`）及新建 / 打开 / 切换示例 / 关闭窗口时的放弃确认弹窗。
+  - 支持快捷键 `Ctrl+S`（保存）、`Ctrl+Shift+S`（另存为）、`Ctrl+O`（打开）、`Ctrl+N`（新建），并在 `⚙` 菜单新增 **另存为** 和 **导出 `.topo`**。
+  - 滚轮缩放改为以鼠标位置为中心（`_zoom_at`），背景网格改为视口裁剪渲染。
+  - 非原生设备（QEMU/Wine）启动及 **全部启动** 改为后台线程异步执行，避免阻塞 GTK 主线程。
+  - `HostConfigDialog` 实现 `refresh_lang()`，随主窗口中英文切换实时刷新。
+  - `.topo` XML 导入/导出支持保留 JSON 格式的节点 `settings` 字段，兼容全部 40 个官方示例 `.topo`；保存拓扑前通过 `sync_host_settings()` 将 CLI `ipconfig` 更改回写至拓扑节点。
+
+### Fixed
+- **删除连线 / 节点未断开底层矩阵**：`_delete_link()` 与 `_delete_node()` 现在会立即调用 `NetFabric.disconnect()` / `disconnect_node()`。
+- **全部停止后再启动 UDP 发送失效**：`NetFabric.start()` 现在会检测并重建已关闭的 `_udp_send_sock`。
+- **默认 MAC 碰撞**：`Topology._next_mac()` 改为分配最小未占用编号，避免删除早期节点后新增节点出现重复 MAC。
+- **CLI `up -d` 误报成功**：启动等待期间通过 `os.waitpid(pid, os.WNOHANG)` 检测子进程异常退出并提示查看 `daemon.log`；同时处理 `control.sock` 非法 JSON。
+- **ICMP 串包防护**：`NativeHost` 接收 Echo Reply 时校验 `ident == 0x4321`。
+- **异常可观测性**：`NetFabric`、`vm.py` 与 `gui.py` 关键路径补充 `logging` 记录，替换静默 `pass`。
+
+### Tests
+- 在 `tests/test_core.py` 与 `tests/test_gui.py` 中新增主机配置校验与热更新、MAC 唯一性、`NetFabric` 重启与断开、`tracert` 与 ICMP `ident` 过滤、CLI 回写与 `.topo` settings 往返、鼠标锚点缩放、脏标记及语言切换测试（共 16 项全部通过）。
+
+---
+
+## [0.1.0] - 2026-12-18
+
+### Added
+- 初始开源版本：基于 QEMU/KVM 的 VRP 路由器/WLAN 运行器、基于 32 位 Wine 的 `S3700`/`S5700`/`USG5500` 运行器、用户态 `NetFabric` 与原生 `PC`/`Server`/`Hub`/`Cloud` 节点、CLI 工具、GTK4 + VTE 3.91 可视化工作台、`.topo` XML 导入/导出（40 个官方示例拓扑校验）及 MIT 许可与中英双语 README。

@@ -7,7 +7,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Vte", "3.91")
 from gi.repository import Vte  # noqa: E402
 
-from ensp_linux.gui import ConsoleWindow, EnspApp, EnspWindow
+from ensp_linux.gui import ConsoleWindow, EnspApp, EnspWindow, HostConfigDialog
 from ensp_linux.topology import TextNote
 
 
@@ -90,6 +90,82 @@ class TestGui(unittest.TestCase):
                 Vte.EraseBinding.ASCII_BACKSPACE,
             )
         finally:
+            win._close_all_consoles()
+            win.manager.stop_all()
+            win.destroy()
+
+    def test_pc_graphical_config_dialog(self) -> None:
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            self.skipTest("No graphical display available")
+        win = EnspWindow(self._get_app())
+        try:
+            win._add_node_from_palette("PC")
+            pc = win.topo.nodes[0]
+            self.assertTrue(win._is_host_node(pc))
+
+            dlg = win._open_host_config_dialog(pc.id)
+            self.assertIsInstance(dlg, HostConfigDialog)
+            self.assertIs(win._open_host_config_dialog(pc.id), dlg)
+
+            # Invalid IP should fail cleanly without mutating node config
+            dlg.entry_ip.set_text("999.1.1.1")
+            self.assertFalse(dlg.apply_changes())
+            self.assertTrue(dlg.feedback_label.get_text())
+            self.assertEqual(pc.settings.get("ip", ""), "")
+
+            # Valid config applies and persists
+            dlg.entry_name.set_text("OfficePC")
+            dlg.entry_ip.set_text("192.168.50.10")
+            dlg.entry_mask.set_text("255.255.255.0")
+            dlg.entry_gw.set_text("192.168.50.1")
+            dlg.entry_mac.set_text("00:e0:fc:50:00:10")
+            self.assertTrue(dlg.apply_changes())
+            self.assertEqual(pc.name, "OfficePC")
+            self.assertEqual(pc.settings["ip"], "192.168.50.10")
+            self.assertEqual(pc.settings["prefix"], 24)
+            self.assertEqual(pc.settings["gateway"], "192.168.50.1")
+            self.assertEqual(pc.mac, "00:e0:fc:50:00:10")
+
+            # Live sync when host starts
+            win._start_node(pc.id)
+            host = win.manager.runners[pc.id]
+            self.assertEqual(host.ip_addr, "192.168.50.10")
+            dlg._run_quick_cmd("ipconfig")
+            start, end = dlg.output_buf.get_bounds()
+            self.assertIn("192.168.50.10", dlg.output_buf.get_text(start, end, False))
+
+            # Clear IP
+            dlg._clear_ip_fields()
+            self.assertTrue(dlg.apply_changes())
+            self.assertEqual(host.ip_addr, "")
+            self.assertEqual(pc.settings["ip"], "")
+
+            # Dirty flag & live language refresh on open HostConfigDialog
+            self.assertTrue(win._dirty)
+            self.assertTrue(win.get_title().startswith("* "))
+            win._toggle_lang()
+            win._toggle_lang()
+
+            # Deleting link disconnects NetFabric endpoints immediately
+            win._add_node_from_palette("PC")
+            pc2 = win.topo.nodes[-1]
+            win._finish_wire(pc.id, "Ethernet0/0/1", pc2.id, "Ethernet0/0/1")
+            link = win.topo.links[0]
+            self.assertIsNotNone(win.manager.fabric._endpoints[(pc.id, "Ethernet0/0/1")].peer)
+            win._delete_link(link.id)
+            self.assertIsNone(win.manager.fabric._endpoints[(pc.id, "Ethernet0/0/1")].peer)
+
+            # Mouse-anchored zoom keeps world point under cursor fixed
+            wx_before, wy_before = win._screen_to_world(400.0, 300.0)
+            win._zoom_at(400.0, 300.0, 1.25)
+            wx_after, wy_after = win._screen_to_world(400.0, 300.0)
+            self.assertAlmostEqual(wx_before, wx_after, places=5)
+            self.assertAlmostEqual(wy_before, wy_after, places=5)
+
+            win._delete_node(pc.id)
+            self.assertNotIn(pc.id, win._config_dialogs)
+        finally:
+            win._close_all_config_dialogs()
             win._close_all_consoles()
             win.manager.stop_all()
             win.destroy()

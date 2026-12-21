@@ -122,6 +122,149 @@ class TestNativeHostsAndFabric(unittest.TestCase):
                 hub.stop()
                 fabric.stop()
 
+    def test_host_config_validation_and_live_update(self) -> None:
+        from ensp_linux.hosts import normalize_mac
+        from ensp_linux.vm import LabManager
+
+        self.assertEqual(normalize_mac("00-E0-FC-AA-00-11"), "00:e0:fc:aa:00:11")
+        with self.assertRaises(ValueError):
+            normalize_mac("01:00:5e:00:00:01")  # multicast
+        with self.assertRaises(ValueError):
+            normalize_mac("not-a-mac")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            topo = Topology("pc_cfg_test")
+            pc1 = topo.add_node("PC", name="PC1")
+            topo.add_node("PC", name="PC2")
+            r1 = topo.add_node("AR1220", name="R1")
+            mgr = LabManager(topo, lab_dir=Path(tmp) / "lab")
+            try:
+                # Configure while stopped
+                cfg = mgr.apply_host_config(
+                    pc1.id,
+                    name="Client1",
+                    ip="192.168.10.20",
+                    mask="255.255.255.0",
+                    gateway="192.168.10.1",
+                    mac="00-E0-FC-12-34-56",
+                )
+                self.assertEqual(cfg["name"], "Client1")
+                self.assertEqual(cfg["ip"], "192.168.10.20")
+                self.assertEqual(cfg["prefix"], 24)
+                self.assertEqual(cfg["mask"], "255.255.255.0")
+                self.assertEqual(cfg["gateway"], "192.168.10.1")
+                self.assertEqual(cfg["mac"], "00:e0:fc:12:34:56")
+
+                # Persistence in topology JSON
+                topo_path = Path(tmp) / "lab.ensp.json"
+                topo.save(topo_path)
+                reloaded = Topology.load(topo_path)
+                r_pc = reloaded.resolve_node("Client1")
+                self.assertEqual(r_pc.settings["ip"], "192.168.10.20")
+                self.assertEqual(r_pc.mac, "00:e0:fc:12:34:56")
+
+                # Start and verify live config loaded & updated
+                runner = mgr.start_node(pc1.id)
+                self.assertEqual(runner.ip_addr, "192.168.10.20")
+                self.assertEqual(runner.mac, "00:e0:fc:12:34:56")
+
+                mgr.apply_host_config(pc1.id, ip="10.0.0.5", mask="16", gateway="10.0.0.1")
+                self.assertEqual(runner.ip_addr, "10.0.0.5")
+                self.assertEqual(runner.prefix, 16)
+                self.assertEqual(runner.gateway, "10.0.0.1")
+
+                # Clear IP
+                mgr.apply_host_config(pc1.id, ip="", gateway="")
+                self.assertEqual(runner.ip_addr, "")
+                self.assertEqual(runner.gateway, "")
+
+                # Validation errors
+                with self.assertRaises(ValueError):
+                    mgr.apply_host_config(pc1.id, name="PC2")  # duplicate
+                with self.assertRaises(ValueError):
+                    mgr.apply_host_config(pc1.id, name="   ")  # empty
+                with self.assertRaises(ValueError):
+                    mgr.apply_host_config(pc1.id, ip="", gateway="10.0.0.1")
+                with self.assertRaises(ValueError):
+                    mgr.apply_host_config(pc1.id, ip="999.0.0.1", mask="24")
+                with self.assertRaises(ValueError):
+                    mgr.apply_host_config(r1.id, ip="10.0.0.1")  # not a host
+
+                # CLI ipconfig change synced back to Topology on sync_host_settings()
+                runner.exec_line("ipconfig 172.16.1.9 24 172.16.1.1")
+                mgr.sync_host_settings()
+                self.assertEqual(pc1.settings["ip"], "172.16.1.9")
+                self.assertEqual(pc1.settings["gateway"], "172.16.1.1")
+
+                # .topo XML export/import preserves PC settings
+                xml_path = Path(tmp) / "pc_lab.topo"
+                topo.export_topo(xml_path)
+                reimp = Topology.import_topo(xml_path)
+                r_pc = reimp.resolve_node(pc1.name)
+                self.assertEqual(r_pc.settings["ip"], "172.16.1.9")
+                self.assertEqual(r_pc.settings["gateway"], "172.16.1.1")
+            finally:
+                mgr.stop_all()
+
+    def test_mac_uniqueness_fabric_restart_and_tracert(self) -> None:
+        import struct
+
+        topo = Topology("mac_test")
+        n1 = topo.add_node("PC", name="PC1")
+        n2 = topo.add_node("PC", name="PC2")
+        topo.remove_node(n1.id)
+        n3 = topo.add_node("PC", name="PC3")
+        self.assertNotEqual(n2.mac, n3.mac)
+
+        fabric = NetFabric()
+        fabric.start()
+        fabric.stop()
+        fabric.start()
+        self.assertIsNotNone(fabric._udp_send_sock)
+        self.assertGreaterEqual(fabric._udp_send_sock.fileno(), 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pc1 = NativeHost("pc1", "PC1", resolve_model("PC"), Path(tmp) / "pc1", fabric, mac="00:e0:fc:cc:00:01")
+            pc2 = NativeHost("pc2", "PC2", resolve_model("PC"), Path(tmp) / "pc2", fabric, mac="00:e0:fc:cc:00:02")
+            try:
+                pc1.start()
+                pc2.start()
+                pc1.configure_ip("10.2.2.1", "24")
+                pc2.configure_ip("10.2.2.2", "24")
+                fabric.connect("pc1", "Ethernet0/0/1", "pc2", "Ethernet0/0/1")
+
+                # Off-subnet without gateway gives clear hint
+                off = "\n".join(pc1.ping("10.99.99.1", count=1))
+                self.assertIn("default gateway is not set", off)
+
+                # Direct tracert reaches pc2
+                tr_out = "\n".join(pc1.tracert("10.2.2.2", max_hops=3))
+                self.assertIn("10.2.2.2", tr_out)
+                self.assertIn("Trace complete.", tr_out)
+
+                # Foreign ICMP ident reply must be ignored
+                wrong_icmp = struct.pack("!BBHHH", 0, 0, 0, 0x9999, 1) + b"x" * 32
+                ip_hdr = struct.pack(
+                    "!BBHHHBBH4s4s",
+                    0x45, 0, 20 + len(wrong_icmp), 1, 0, 64, 1, 0,
+                    b"\x0a\x02\x02\x02", b"\x0a\x02\x02\x01",
+                )
+                import threading
+                ev = threading.Event()
+                pc1._ping_events[1] = ev
+                pc1.on_frame(pc1.mac_bytes + pc2.mac_bytes + struct.pack("!H", 0x0800) + ip_hdr + wrong_icmp)
+                self.assertFalse(ev.is_set())
+                pc1._ping_events.pop(1, None)
+
+                # disconnect_node severs link immediately
+                fabric.disconnect_node("pc1")
+                self.assertIsNone(fabric._endpoints[("pc1", "Ethernet0/0/1")].peer)
+                self.assertIsNone(fabric._endpoints[("pc2", "Ethernet0/0/1")].peer)
+            finally:
+                pc1.stop()
+                pc2.stop()
+                fabric.stop()
+
 
 class TestCliWorkflow(unittest.TestCase):
     def test_cli_init_add_up_status_down(self) -> None:

@@ -80,6 +80,15 @@ class Topology:
             idx += 1
         return f"{m.default_prefix}{idx}"
 
+    def _next_mac(self) -> str:
+        used = {n.mac.lower().replace("-", ":") for n in self.nodes if n.mac}
+        seed = 1
+        while True:
+            cand = _default_mac(seed)
+            if cand not in used:
+                return cand
+            seed += 1
+
     def add_node(
         self,
         model_name: str,
@@ -91,7 +100,7 @@ class Topology:
         node_name = name or self.next_name(m.model)
         if any(n.name == node_name for n in self.nodes):
             raise ValueError(f"Node name already exists: {node_name}")
-        mac = _default_mac(len(self.nodes) + 1)
+        mac = self._next_mac()
         node = NodeConfig(
             id=_new_uuid(),
             name=node_name,
@@ -221,7 +230,16 @@ class Topology:
             cy = float(raw_y) + 27.0 if raw_y is not None else 160.0
             mac = dev.attrib.get("system_mac", "").replace("-", ":").lower()
             if not mac:
-                mac = _default_mac(len(topo.nodes) + 1)
+                mac = topo._next_mac()
+            raw_settings = dev.attrib.get("settings", "").strip()
+            settings: dict = {}
+            if raw_settings.startswith("{"):
+                try:
+                    parsed = json.loads(raw_settings)
+                    if isinstance(parsed, dict):
+                        settings = parsed
+                except json.JSONDecodeError:
+                    settings = {}
 
             # Build cumulative logical slot names from <slot><interface .../> tags
             idx_names: list[str] = []
@@ -255,6 +273,7 @@ class Topology:
                     y=cy,
                     mac=mac,
                     startup_cfg=startup_cfg,
+                    settings=settings,
                 )
             )
 
@@ -350,7 +369,7 @@ class Topology:
                 name=n.name,
                 poe="0",
                 model=n.model,
-                settings="",
+                settings=json.dumps(n.settings, ensure_ascii=False) if n.settings else "",
                 system_mac=mac_ensp,
                 com_port=str(2000 + idx),
                 bootmode="0",

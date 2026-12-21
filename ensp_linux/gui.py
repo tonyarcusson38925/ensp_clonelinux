@@ -1,9 +1,12 @@
 """GTK4 + Cairo + Vte 3.91 visual topology workbench for eNSP Linux."""
 
+import logging
 import math
 import sys
 import threading
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 import gi
 
@@ -16,6 +19,7 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango, Rsvg, 
 from .app_icon import APP_ID
 from .assets import assets_ready, init_assets
 from .config import BASE_DIR, EXAMPLES_DIR, ICONS_DIR, PROJECTS_DIR
+from .hosts import NativeHost
 from .i18n import get_lang, set_lang, tr
 from .models import DEVICE_MODELS, resolve_interface
 from .topology import LinkConfig, NodeConfig, TextNote, Topology
@@ -54,6 +58,23 @@ togglebutton.tool-tile {
 button.example-item {
     border-radius: 6px;
     padding: 5px 8px;
+}
+.cfg-error {
+    color: #f87171;
+}
+.cfg-ok {
+    color: #4ade80;
+}
+.cfg-muted {
+    opacity: 0.72;
+    font-size: 12px;
+}
+textview.cfg-console,
+textview.cfg-console text {
+    background-color: #0b1220;
+    color: #e2e8f0;
+    font-family: monospace;
+    font-size: 12px;
 }
 """
 
@@ -175,6 +196,380 @@ class ConsoleWindow(Gtk.Window):
         self.set_child(self.console)
 
 
+class HostConfigDialog(Gtk.Window):
+    """Graphical IPv4, MAC, hostname, and diagnostic configuration dialog for PC / Server nodes."""
+
+    def __init__(self, parent: "EnspWindow", node_id: str) -> None:
+        self.win = parent
+        self.node_id = node_id
+        self._closed = False
+        self._ping_busy = False
+        node = parent.topo.resolve_node(node_id)
+        super().__init__(
+            title=parent._tr("host_cfg_title").format(name=node.name, model=node.model),
+            transient_for=parent,
+        )
+        self.set_default_size(520, 440)
+        self.set_destroy_with_parent(True)
+        self.connect("close-request", self._on_close)
+
+        key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(12)
+        root.set_margin_bottom(12)
+        root.set_margin_start(14)
+        root.set_margin_end(14)
+        self.set_child(root)
+
+        # Header summary (icon + name/model + link info + start/stop toggle)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hdr.append(parent.icons.make_image(node.model_def().icon_file, size=34))
+        info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        self.lbl_title = Gtk.Label(label=f"{node.name} ({node.model})", xalign=0.0)
+        self.lbl_title.add_css_class("title-4")
+        self.lbl_meta = Gtk.Label(xalign=0.0)
+        self.lbl_meta.add_css_class("cfg-muted")
+        info_col.append(self.lbl_title)
+        info_col.append(self.lbl_meta)
+        hdr.append(info_col)
+
+        self.btn_power = Gtk.Button()
+        self.btn_power.connect("clicked", lambda _b: self._toggle_power())
+        hdr.append(self.btn_power)
+        root.append(hdr)
+
+        notebook = Gtk.Notebook()
+        notebook.set_vexpand(True)
+        root.append(notebook)
+
+        # Tab 1: Basic Config
+        basic_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        basic_box.set_margin_top(12)
+        basic_box.set_margin_bottom(8)
+        basic_box.set_margin_start(10)
+        basic_box.set_margin_end(10)
+
+        grid = Gtk.Grid(column_spacing=12, row_spacing=10)
+        grid.set_hexpand(True)
+
+        cfg = parent.manager.get_host_config(node_id)
+        self._form_labels: list[tuple[str, Gtk.Label]] = []
+
+        def _row(row_idx: int, label_key: str, value: str, placeholder: str = "") -> Gtk.Entry:
+            lbl = Gtk.Label(label=parent._tr(label_key), xalign=1.0)
+            lbl.set_size_request(110, -1)
+            self._form_labels.append((label_key, lbl))
+            entry = Gtk.Entry()
+            entry.set_hexpand(True)
+            entry.set_text(value)
+            if placeholder:
+                entry.set_placeholder_text(placeholder)
+            entry.connect("activate", lambda _e: self.apply_changes())
+            grid.attach(lbl, 0, row_idx, 1, 1)
+            grid.attach(entry, 1, row_idx, 1, 1)
+            return entry
+
+        self.entry_name = _row(0, "host_name", cfg["name"], "PC1")
+        self.entry_ip = _row(1, "ip_address", cfg["ip"], "192.168.1.10")
+        self.entry_mask = _row(2, "subnet_mask", cfg["mask"] or "255.255.255.0", "255.255.255.0")
+        self.entry_gw = _row(3, "default_gateway", cfg["gateway"], "192.168.1.1")
+        self.entry_mac = _row(4, "mac_address", cfg["mac"], "00:e0:fc:aa:00:01")
+        basic_box.append(grid)
+
+        self.feedback_label = Gtk.Label(xalign=0.0)
+        self.feedback_label.set_wrap(True)
+        basic_box.append(self.feedback_label)
+
+        spacer = Gtk.Box(vexpand=True)
+        basic_box.append(spacer)
+
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.btn_cli = Gtk.Button(label=parent._tr("open_console"))
+        self.btn_cli.connect("clicked", lambda _b: self.win._open_console_for(self.node_id))
+        self.btn_clear = Gtk.Button(label=parent._tr("clear_ip"))
+        self.btn_clear.connect("clicked", lambda _b: self._clear_ip_fields())
+
+        self.btn_cancel = Gtk.Button(label=parent._tr("cancel"))
+        self.btn_cancel.connect("clicked", lambda _b: self.close())
+        self.btn_apply = Gtk.Button(label=parent._tr("apply"))
+        self.btn_apply.add_css_class("suggested-action")
+        self.btn_apply.connect("clicked", lambda _b: self.apply_changes())
+
+        actions.append(self.btn_cli)
+        actions.append(self.btn_clear)
+        actions.append(Gtk.Box(hexpand=True))
+        actions.append(self.btn_cancel)
+        actions.append(self.btn_apply)
+        basic_box.append(actions)
+
+        self._lbl_tab_basic = Gtk.Label(label=parent._tr("tab_basic_cfg"))
+        notebook.append_page(basic_box, self._lbl_tab_basic)
+
+        # Tab 2: Tools & Ping
+        tools_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        tools_box.set_margin_top(10)
+        tools_box.set_margin_bottom(8)
+        tools_box.set_margin_start(10)
+        tools_box.set_margin_end(10)
+
+        ping_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._lbl_ping_target = Gtk.Label(label=parent._tr("ping_target"))
+        ping_row.append(self._lbl_ping_target)
+        self.entry_ping_ip = Gtk.Entry()
+        self.entry_ping_ip.set_hexpand(True)
+        self.entry_ping_ip.set_placeholder_text("192.168.1.1")
+        if cfg["gateway"]:
+            self.entry_ping_ip.set_text(cfg["gateway"])
+        self.entry_ping_ip.connect("activate", lambda _e: self._run_ping())
+        ping_row.append(self.entry_ping_ip)
+
+        self._lbl_ping_count = Gtk.Label(label=parent._tr("ping_count"))
+        ping_row.append(self._lbl_ping_count)
+        self.spin_ping_count = Gtk.SpinButton.new_with_range(1, 10, 1)
+        self.spin_ping_count.set_value(4)
+        ping_row.append(self.spin_ping_count)
+
+        self.btn_ping = Gtk.Button(label=parent._tr("ping_btn"))
+        self.btn_ping.add_css_class("suggested-action")
+        self.btn_ping.connect("clicked", lambda _b: self._run_ping())
+        ping_row.append(self.btn_ping)
+
+        self.btn_tracert = Gtk.Button(label=parent._tr("tracert_btn"))
+        self.btn_tracert.connect("clicked", lambda _b: self._run_tracert())
+        ping_row.append(self.btn_tracert)
+        tools_box.append(ping_row)
+
+        quick_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        b_ipcfg = Gtk.Button(label="ipconfig")
+        b_ipcfg.connect("clicked", lambda _b: self._run_quick_cmd("ipconfig"))
+        b_arp = Gtk.Button(label="arp")
+        b_arp.connect("clicked", lambda _b: self._run_quick_cmd("arp"))
+        self.btn_tty = Gtk.Button(label=parent._tr("open_console"))
+        self.btn_tty.connect("clicked", lambda _b: self.win._open_console_for(self.node_id))
+        quick_row.append(b_ipcfg)
+        quick_row.append(b_arp)
+        quick_row.append(Gtk.Box(hexpand=True))
+        quick_row.append(self.btn_tty)
+        tools_box.append(quick_row)
+
+        self.output_view = Gtk.TextView()
+        self.output_view.set_editable(False)
+        self.output_view.set_cursor_visible(False)
+        self.output_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.output_view.set_left_margin(8)
+        self.output_view.set_right_margin(8)
+        self.output_view.set_top_margin(6)
+        self.output_view.set_bottom_margin(6)
+        self.output_view.add_css_class("cfg-console")
+        self.output_buf = self.output_view.get_buffer()
+
+        out_scroll = Gtk.ScrolledWindow()
+        out_scroll.set_vexpand(True)
+        out_scroll.set_child(self.output_view)
+        tools_box.append(out_scroll)
+
+        self._lbl_tab_tools = Gtk.Label(label=parent._tr("tab_cli_tools"))
+        notebook.append_page(tools_box, self._lbl_tab_tools)
+        self.refresh_status()
+
+    def refresh_lang(self) -> None:
+        if self._closed:
+            return
+        for key, lbl in self._form_labels:
+            lbl.set_text(self.win._tr(key))
+        self._lbl_tab_basic.set_text(self.win._tr("tab_basic_cfg"))
+        self._lbl_tab_tools.set_text(self.win._tr("tab_cli_tools"))
+        self._lbl_ping_target.set_text(self.win._tr("ping_target"))
+        self._lbl_ping_count.set_text(self.win._tr("ping_count"))
+        self.btn_cli.set_label(self.win._tr("open_console"))
+        self.btn_tty.set_label(self.win._tr("open_console"))
+        self.btn_clear.set_label(self.win._tr("clear_ip"))
+        self.btn_cancel.set_label(self.win._tr("cancel"))
+        self.btn_apply.set_label(self.win._tr("apply"))
+        if not self._ping_busy:
+            self.btn_ping.set_label(self.win._tr("ping_btn"))
+            self.btn_tracert.set_label(self.win._tr("tracert_btn"))
+        self.refresh_status()
+
+    def _on_close(self, _w) -> bool:
+        self._closed = True
+        self.win._config_dialogs.pop(self.node_id, None)
+        return False
+
+    def _on_key_pressed(self, _ctrl, keyval: int, _keycode: int, _state: Gdk.ModifierType) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def _peer_summary(self, node: NodeConfig) -> str:
+        iface = node.model_def().interfaces[0].name
+        nmap = {n.id: n for n in self.win.topo.nodes}
+        for link in self.win.topo.links:
+            if link.a_node == node.id and link.a_if == iface:
+                peer = nmap.get(link.b_node)
+                if peer:
+                    return f"{iface} ↔ {peer.name}:{link.b_if}"
+            elif link.b_node == node.id and link.b_if == iface:
+                peer = nmap.get(link.a_node)
+                if peer:
+                    return f"{iface} ↔ {peer.name}:{link.a_if}"
+        return f"{iface} ({self.win._tr('peer_none')})"
+
+    def refresh_status(self) -> None:
+        if self._closed:
+            return
+        try:
+            node = self.win.topo.resolve_node(self.node_id)
+        except KeyError:
+            self.close()
+            return
+        st = self.win.manager.node_state(node.id)
+        st_key = {
+            "running": "status_running",
+            "booting": "status_booting",
+            "error": "status_error",
+        }.get(st, "status_stopped")
+        self.set_title(self.win._tr("host_cfg_title").format(name=node.name, model=node.model))
+        self.lbl_title.set_text(f"{node.name} ({node.model})")
+        self.lbl_meta.set_text(
+            f"{self.win._tr(st_key)} · {self.win._tr('interface_info')}: {self._peer_summary(node)}"
+        )
+        if st in ("running", "booting"):
+            self.btn_power.set_label(self.win._tr("stop_node"))
+            self.btn_power.remove_css_class("suggested-action")
+            self.btn_power.add_css_class("destructive-action")
+        else:
+            self.btn_power.set_label(self.win._tr("start_node"))
+            self.btn_power.remove_css_class("destructive-action")
+            self.btn_power.add_css_class("suggested-action")
+
+    def _toggle_power(self) -> None:
+        st = self.win.manager.node_state(self.node_id)
+        if st in ("running", "booting"):
+            self.win._stop_node(self.node_id)
+        else:
+            self.win._start_node(self.node_id)
+        self.refresh_status()
+
+    def _set_feedback(self, msg: str, *, is_error: bool) -> None:
+        self.feedback_label.set_text(msg)
+        self.feedback_label.remove_css_class("cfg-error")
+        self.feedback_label.remove_css_class("cfg-ok")
+        self.feedback_label.add_css_class("cfg-error" if is_error else "cfg-ok")
+
+    def _clear_ip_fields(self) -> None:
+        self.entry_ip.set_text("")
+        self.entry_gw.set_text("")
+        self.feedback_label.set_text("")
+
+    def apply_changes(self) -> bool:
+        try:
+            cfg = self.win.manager.apply_host_config(
+                self.node_id,
+                name=self.entry_name.get_text(),
+                ip=self.entry_ip.get_text(),
+                mask=self.entry_mask.get_text(),
+                gateway=self.entry_gw.get_text(),
+                mac=self.entry_mac.get_text(),
+            )
+        except Exception as exc:
+            self._set_feedback(str(exc), is_error=True)
+            return False
+
+        self.entry_name.set_text(cfg["name"])
+        self.entry_ip.set_text(cfg["ip"])
+        self.entry_mask.set_text(cfg["mask"] or "255.255.255.0")
+        self.entry_gw.set_text(cfg["gateway"])
+        self.entry_mac.set_text(cfg["mac"])
+
+        # Keep open standalone CLI window title synced when renamed
+        cwin = self.win._console_windows.get(self.node_id)
+        if cwin is not None:
+            node = self.win.topo.resolve_node(self.node_id)
+            cwin.set_title(f"{node.name} ({node.model}) - CLI")
+            cwin.console.node_name = node.name
+
+        self._set_feedback(self.win._tr("saved_applied"), is_error=False)
+        self.win._mark_dirty()
+        self.win._refresh_all()
+        return True
+
+    def _set_output(self, text: str) -> None:
+        if self._closed:
+            return
+        self.output_buf.set_text(text)
+
+    def _run_quick_cmd(self, cmd: str) -> None:
+        runner = self.win.manager.runners.get(self.node_id)
+        if isinstance(runner, NativeHost) and runner.is_alive():
+            self._set_output(runner.exec_line(cmd))
+            return
+        if cmd == "ipconfig":
+            cfg = self.win.manager.get_host_config(self.node_id)
+            node = self.win.topo.resolve_node(self.node_id)
+            self._set_output(
+                f"Host: {node.name} ({node.model})\n"
+                f"MAC : {cfg['mac']}\n"
+                f"IP  : {cfg['ip'] or 'unassigned'}\n"
+                f"Mask: {cfg['mask'] or '-'}\n"
+                f"GW  : {cfg['gateway'] or '-'}"
+            )
+            return
+        self._set_output(self.win._tr("host_not_running"))
+
+    def _run_diag(self, kind: str) -> None:
+        if self._ping_busy:
+            return
+        target = self.entry_ping_ip.get_text().strip()
+        if not target:
+            return
+        runner = self.win.manager.runners.get(self.node_id)
+        if not isinstance(runner, NativeHost) or not runner.is_alive():
+            self._set_output(self.win._tr("host_not_running"))
+            return
+        count = int(self.spin_ping_count.get_value_as_int())
+        self._ping_busy = True
+        self.btn_ping.set_sensitive(False)
+        self.btn_tracert.set_sensitive(False)
+        if kind == "ping":
+            self.btn_ping.set_label(self.win._tr("pinging"))
+            self._set_output(f"Ping {target} ...")
+        else:
+            self.btn_tracert.set_label(self.win._tr("tracing"))
+            self._set_output(f"Tracert {target} ...")
+
+        def _worker() -> None:
+            try:
+                lines = runner.ping(target, count=count) if kind == "ping" else runner.tracert(target)
+                out = "\n".join(lines)
+            except Exception as exc:
+                out = f"Error: {exc}"
+
+            def _finish() -> bool:
+                self._ping_busy = False
+                if not self._closed:
+                    self.btn_ping.set_sensitive(True)
+                    self.btn_tracert.set_sensitive(True)
+                    self.btn_ping.set_label(self.win._tr("ping_btn"))
+                    self.btn_tracert.set_label(self.win._tr("tracert_btn"))
+                    self._set_output(out)
+                return False
+
+            GLib.idle_add(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_ping(self) -> None:
+        self._run_diag("ping")
+
+    def _run_tracert(self) -> None:
+        self._run_diag("tracert")
+
+
 class EnspWindow(Gtk.ApplicationWindow):
     """Main GTK4 visual workbench window."""
 
@@ -198,6 +593,10 @@ class EnspWindow(Gtk.ApplicationWindow):
         self._wire_src: tuple[str, str] | None = None  # (node_id, if_name)
         self._hover_wx: float = 0.0
         self._hover_wy: float = 0.0
+        self._cursor_sx: float = 0.0
+        self._cursor_sy: float = 0.0
+        self._dirty: bool = False
+        self._starting_all: bool = False
 
         self.zoom: float = 1.0
         self.pan_x: float = 0.0
@@ -209,6 +608,7 @@ class EnspWindow(Gtk.ApplicationWindow):
         self._drop_hover: tuple[float, float] | None = None
         self._note_rects: list[tuple[float, float, float, float]] = []
         self._console_windows: dict[str, ConsoleWindow] = {}
+        self._config_dialogs: dict[str, HostConfigDialog] = {}
         self._capturing_links: set[str] = set()
         self._tool_updating = False
 
@@ -230,7 +630,7 @@ class EnspWindow(Gtk.ApplicationWindow):
         return tr(key, self.lang)
 
     def _build_ui(self) -> None:
-        self.set_title(self._tr("app_title"))
+        self._update_window_title()
 
         # Clean top toolbar matching eNSP workflow
         hb = Gtk.HeaderBar()
@@ -417,6 +817,18 @@ class EnspWindow(Gtk.ApplicationWindow):
         box.set_margin_start(6)
         box.set_margin_end(6)
 
+        self._btn_save_as = Gtk.Button(label=self._tr("save_as"))
+        self._btn_save_as.add_css_class("flat")
+        self._btn_save_as.connect("clicked", lambda _b, pp=pop: (pp.popdown(), self._on_save_as()))
+        box.append(self._btn_save_as)
+
+        self._btn_export_topo = Gtk.Button(label=self._tr("export_topo"))
+        self._btn_export_topo.add_css_class("flat")
+        self._btn_export_topo.connect("clicked", lambda _b, pp=pop: (pp.popdown(), self._on_export_topo()))
+        box.append(self._btn_export_topo)
+
+        box.append(Gtk.Separator())
+
         self._btn_reset_view = Gtk.Button(label=self._tr("zoom_reset"))
         self._btn_reset_view.add_css_class("flat")
         self._btn_reset_view.connect("clicked", lambda _b, pp=pop: (pp.popdown(), self._reset_view()))
@@ -545,7 +957,56 @@ class EnspWindow(Gtk.ApplicationWindow):
             self._tool_updating = False
         self._refresh_all()
 
-    def _on_window_key_pressed(self, _ctrl, keyval: int, _keycode: int, _state: Gdk.ModifierType) -> bool:
+    def _update_window_title(self) -> None:
+        mark = "* " if self._dirty else ""
+        self.set_title(f"{mark}{self.topo.name} — {self._tr('app_title')}")
+
+    def _mark_dirty(self, dirty: bool = True) -> None:
+        self._dirty = dirty
+        self._update_window_title()
+
+    def _confirm_discard(self, on_proceed) -> None:
+        if not self._dirty:
+            on_proceed()
+            return
+        dlg = Gtk.Window(title=self._tr("unsaved_title"), transient_for=self, modal=True)
+        dlg.set_default_size(380, 140)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(16)
+        box.set_margin_bottom(14)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+        lbl = Gtk.Label(label=self._tr("unsaved_prompt"), xalign=0.0)
+        lbl.set_wrap(True)
+        box.append(lbl)
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        b_cancel = Gtk.Button(label=self._tr("cancel"))
+        b_discard = Gtk.Button(label=self._tr("discard"))
+        b_discard.add_css_class("destructive-action")
+        b_cancel.connect("clicked", lambda _b: dlg.close())
+        b_discard.connect("clicked", lambda _b: (dlg.close(), on_proceed()))
+        btns.append(b_cancel)
+        btns.append(b_discard)
+        box.append(btns)
+        dlg.set_child(box)
+        dlg.present()
+
+    def _on_window_key_pressed(self, _ctrl, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if ctrl:
+            if keyval in (Gdk.KEY_s, Gdk.KEY_S):
+                if shift:
+                    self._on_save_as()
+                else:
+                    self._on_save()
+                return True
+            if keyval in (Gdk.KEY_o, Gdk.KEY_O):
+                self._on_open_dialog()
+                return True
+            if keyval in (Gdk.KEY_n, Gdk.KEY_N):
+                self._on_new_lab()
+                return True
         if keyval == Gdk.KEY_Escape:
             if self._wire_src is not None:
                 self._wire_src = None
@@ -601,6 +1062,8 @@ class EnspWindow(Gtk.ApplicationWindow):
         return None
 
     def _on_canvas_motion(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
+        self._cursor_sx = x
+        self._cursor_sy = y
         if self._wire_src is None:
             return
         self._hover_wx, self._hover_wy = self._screen_to_world(x, y)
@@ -684,7 +1147,10 @@ class EnspWindow(Gtk.ApplicationWindow):
             self.selected_link_id = None
             self.selected_note_idx = None
             if n_press == 2 and btn == 1:
-                self._open_console_for(hit_node.id)
+                if self._is_host_node(hit_node):
+                    self._open_host_config_dialog(hit_node.id)
+                else:
+                    self._open_console_for(hit_node.id)
         else:
             hit_note = self._hit_note(wx, wy)
             if hit_note is not None:
@@ -712,6 +1178,7 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.topo.add_link(src_id, src_if, dst_id, dst_if)
         self.manager.sync_links()
         self._wire_src = None
+        self._mark_dirty()
         self._refresh_all()
 
     def _popup_menu_at(self, pop: Gtk.Popover, x: float, y: float) -> None:
@@ -800,6 +1267,8 @@ class EnspWindow(Gtk.ApplicationWindow):
             box.append(btn)
             return btn
 
+        if self._is_host_node(node):
+            _add_item(self._tr("configure_host"), lambda nid=node.id: self._open_host_config_dialog(nid))
         _add_item(self._tr("open_console"), lambda nid=node.id: self._open_console_for(nid))
         if st in ("running", "booting"):
             _add_item(self._tr("stop_node"), lambda nid=node.id: self._stop_node(nid))
@@ -955,6 +1424,7 @@ class EnspWindow(Gtk.ApplicationWindow):
                 if txt:
                     self.topo.notes[existing_idx].text = txt
                     self.selected_note_idx = existing_idx
+                    self._mark_dirty()
                 else:
                     self._delete_note(existing_idx)
             elif txt:
@@ -962,6 +1432,7 @@ class EnspWindow(Gtk.ApplicationWindow):
                 self.selected_note_idx = len(self.topo.notes) - 1
                 self.selected_node_id = None
                 self.selected_link_id = None
+                self._mark_dirty()
             dlg.close()
             if self.tool_mode == "note":
                 self._set_tool_mode("select")
@@ -1018,14 +1489,29 @@ class EnspWindow(Gtk.ApplicationWindow):
             self.pan_y = self._drag_start_y + dy
         self.canvas.queue_draw()
 
-    def _on_drag_end(self, _g: Gtk.GestureDrag, _dx: float, _dy: float) -> None:
+    def _on_drag_end(self, _g: Gtk.GestureDrag, dx: float, dy: float) -> None:
+        if (self._drag_node_id or self._drag_note_idx is not None) and (abs(dx) > 1.0 or abs(dy) > 1.0):
+            self._mark_dirty()
         self._drag_node_id = None
         self._drag_note_idx = None
 
+    def _zoom_at(self, sx: float, sy: float, factor: float) -> None:
+        old_zoom = self.zoom
+        new_zoom = max(0.4, min(2.2, old_zoom * factor))
+        if abs(new_zoom - old_zoom) < 1e-6:
+            return
+        wx = (sx - self.pan_x) / old_zoom
+        wy = (sy - self.pan_y) / old_zoom
+        self.zoom = new_zoom
+        self.pan_x = sx - wx * new_zoom
+        self.pan_y = sy - wy * new_zoom
+        self.canvas.queue_draw()
+
     def _on_canvas_scroll(self, _c: Gtk.EventControllerScroll, _dx: float, dy: float) -> bool:
         factor = 0.9 if dy > 0 else 1.1
-        self.zoom = max(0.4, min(2.2, self.zoom * factor))
-        self.canvas.queue_draw()
+        anchor_x = self._cursor_sx if self._cursor_sx > 0 else self.canvas.get_width() / 2
+        anchor_y = self._cursor_sy if self._cursor_sy > 0 else self.canvas.get_height() / 2
+        self._zoom_at(anchor_x, anchor_y, factor)
         return True
 
     def _reset_view(self) -> None:
@@ -1043,18 +1529,20 @@ class EnspWindow(Gtk.ApplicationWindow):
         cr.translate(self.pan_x, self.pan_y)
         cr.scale(self.zoom, self.zoom)
 
-        # Subtle grid
+        # Subtle viewport-clipped grid
         cr.set_source_rgba(0.25, 0.33, 0.45, 0.25)
         cr.set_line_width(1.0)
         step = 40
-        max_w = int((width - self.pan_x) / self.zoom) + step
-        max_h = int((height - self.pan_y) / self.zoom) + step
-        for gx in range(0, max(2000, max_w), step):
-            cr.move_to(gx, 0)
-            cr.line_to(gx, max(1600, max_h))
-        for gy in range(0, max(1600, max_h), step):
-            cr.move_to(0, gy)
-            cr.line_to(max(2000, max_w), gy)
+        min_x = int(math.floor((-self.pan_x / self.zoom) / step)) * step
+        max_x = int(math.ceil(((width - self.pan_x) / self.zoom) / step)) * step
+        min_y = int(math.floor((-self.pan_y / self.zoom) / step)) * step
+        max_y = int(math.ceil(((height - self.pan_y) / self.zoom) / step)) * step
+        for gx in range(min_x, max_x + step, step):
+            cr.move_to(gx, min_y)
+            cr.line_to(gx, max_y)
+        for gy in range(min_y, max_y + step, step):
+            cr.move_to(min_x, gy)
+            cr.line_to(max_x, gy)
         cr.stroke()
 
         node_map = {n.id: n for n in self.topo.nodes}
@@ -1199,6 +1687,22 @@ class EnspWindow(Gtk.ApplicationWindow):
             cr.move_to(node.x - ext.width / 2, node.y + 45)
             cr.show_text(node.name)
 
+            # Subtle IPv4 badge for configured PC / Server hosts
+            if m.backend in ("native_pc", "native_server"):
+                runner = self.manager.runners.get(node.id)
+                if isinstance(runner, NativeHost):
+                    hip, hpre = runner.ip_addr, runner.prefix
+                else:
+                    hip = str(node.settings.get("ip", "") or "")
+                    hpre = int(node.settings.get("prefix", 24) or 24)
+                if hip:
+                    ip_txt = f"{hip}/{hpre}"
+                    cr.set_font_size(9.5)
+                    iext = cr.text_extents(ip_txt)
+                    cr.set_source_rgba(0.64, 0.80, 0.96, 0.9)
+                    cr.move_to(node.x - iext.width / 2, node.y + 58)
+                    cr.show_text(ip_txt)
+
         if self._drop_hover is not None:
             hx, hy = self._drop_hover
             cr.save()
@@ -1219,6 +1723,8 @@ class EnspWindow(Gtk.ApplicationWindow):
 
     def _refresh_all(self) -> None:
         self.canvas.queue_draw()
+        for dlg in list(self._config_dialogs.values()):
+            dlg.refresh_status()
         if self._wire_src is not None:
             src_node = self.topo.resolve_node(self._wire_src[0])
             self._set_status(
@@ -1245,14 +1751,37 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.selected_node_id = node.id
         self.selected_link_id = None
         self.selected_note_idx = None
+        self._mark_dirty()
         self._refresh_all()
 
-    def _start_node(self, node_id: str) -> None:
-        try:
-            self.manager.start_node(node_id)
-        except Exception as exc:
-            self._set_status(f"Error: {exc}")
-        self._refresh_all()
+    def _start_node(self, node_id: str, *, async_run: bool = True) -> None:
+        node = self.topo.resolve_node(node_id)
+        if not async_run or node.model_def().backend.startswith("native_"):
+            try:
+                self.manager.start_node(node_id)
+            except Exception as exc:
+                self._set_status(f"Error: {exc}")
+            self._refresh_all()
+            return
+
+        self._set_status(self._tr("starting_node").format(name=node.name))
+
+        def _worker() -> None:
+            err = ""
+            try:
+                self.manager.start_node(node_id)
+            except Exception as exc:
+                err = str(exc)
+
+            def _done() -> bool:
+                self._refresh_all()
+                if err:
+                    self._set_status(f"Error: {err}")
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _stop_node(self, node_id: str) -> None:
         self._close_console_window(node_id)
@@ -1261,29 +1790,35 @@ class EnspWindow(Gtk.ApplicationWindow):
 
     def _delete_node(self, node_id: str) -> None:
         self._close_console_window(node_id)
+        self._close_config_dialog(node_id)
+        self.manager.fabric.disconnect_node(node_id)
         self.manager.stop_node(node_id)
         self.topo.remove_node(node_id)
         if self.selected_node_id == node_id:
             self.selected_node_id = None
         if self._wire_src and self._wire_src[0] == node_id:
             self._wire_src = None
+        self._mark_dirty()
         self._refresh_all()
 
     def _delete_link(self, link_id: str) -> None:
-        if link_id in self._capturing_links:
-            for l in self.topo.links:
-                if l.id == link_id:
+        for l in self.topo.links:
+            if l.id == link_id:
+                if link_id in self._capturing_links:
                     self.manager.fabric.stop_capture(l.a_node, l.a_if)
-                    break
-            self._capturing_links.discard(link_id)
+                    self._capturing_links.discard(link_id)
+                self.manager.fabric.disconnect(l.a_node, l.a_if, l.b_node, l.b_if)
+                break
         self.topo.remove_link(link_id)
         if self.selected_link_id == link_id:
             self.selected_link_id = None
+        self._mark_dirty()
         self._refresh_all()
 
     def _delete_note(self, note_idx: int) -> None:
         if 0 <= note_idx < len(self.topo.notes):
             del self.topo.notes[note_idx]
+            self._mark_dirty()
         if self.selected_note_idx == note_idx:
             self.selected_note_idx = None
         elif self.selected_note_idx is not None and self.selected_note_idx > note_idx:
@@ -1291,11 +1826,36 @@ class EnspWindow(Gtk.ApplicationWindow):
         self._refresh_all()
 
     def _on_start_all(self) -> None:
-        try:
-            self.manager.start_all()
-        except Exception as exc:
-            self._set_status(f"Error: {exc}")
-        self._refresh_all()
+        if self._starting_all:
+            return
+        self._starting_all = True
+        self.btn_start_all.set_sensitive(False)
+        self._set_status(self._tr("starting_all"))
+
+        def _worker() -> None:
+            errors: list[str] = []
+            try:
+                self.manager.fabric.start()
+                for n in list(self.topo.nodes):
+                    try:
+                        self.manager.start_node(n.id)
+                    except Exception as exc:
+                        errors.append(f"{n.name}: {exc}")
+                self.manager.sync_links()
+            except Exception as exc:
+                errors.append(str(exc))
+
+            def _done() -> bool:
+                self._starting_all = False
+                self.btn_start_all.set_sensitive(True)
+                self._refresh_all()
+                if errors:
+                    self._set_status("Error: " + "; ".join(errors))
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_stop_all(self) -> None:
         self._close_all_consoles()
@@ -1310,6 +1870,29 @@ class EnspWindow(Gtk.ApplicationWindow):
         elif self.selected_note_idx is not None:
             self._delete_note(self.selected_note_idx)
 
+    def _is_host_node(self, node: NodeConfig) -> bool:
+        return node.model_def().backend in ("native_pc", "native_server")
+
+    def _close_config_dialog(self, node_id: str) -> None:
+        dlg = self._config_dialogs.pop(node_id, None)
+        if dlg is not None:
+            dlg.close()
+
+    def _close_all_config_dialogs(self) -> None:
+        for nid in list(self._config_dialogs):
+            self._close_config_dialog(nid)
+
+    def _open_host_config_dialog(self, node_id: str) -> HostConfigDialog:
+        existing = self._config_dialogs.get(node_id)
+        if existing is not None:
+            existing.refresh_status()
+            existing.present()
+            return existing
+        dlg = HostConfigDialog(self, node_id)
+        self._config_dialogs[node_id] = dlg
+        dlg.present()
+        return dlg
+
     def _close_console_window(self, node_id: str) -> None:
         win = self._console_windows.pop(node_id, None)
         if win is not None:
@@ -1323,7 +1906,7 @@ class EnspWindow(Gtk.ApplicationWindow):
         node = self.topo.resolve_node(node_id)
         port = self.manager.console_port(node_id)
         if not port:
-            self._start_node(node_id)
+            self._start_node(node_id, async_run=False)
             port = self.manager.console_port(node_id)
         if not port:
             self._set_status(f"{node.name} has no console.")
@@ -1347,33 +1930,43 @@ class EnspWindow(Gtk.ApplicationWindow):
         win.console.term.grab_focus()
 
     def _on_new_lab(self) -> None:
-        self._close_all_consoles()
-        self.manager.stop_all()
-        self.topo = Topology(name=f"lab_{len(self.topo.nodes) + 1}")
-        self.topo_path = None
-        self.lab_dir = PROJECTS_DIR / self.topo.name
-        self.manager = LabManager(self.topo, lab_dir=self.lab_dir, on_node_state=self._on_node_state_bg)
-        self.selected_node_id = None
-        self.selected_link_id = None
-        self.selected_note_idx = None
-        self._wire_src = None
-        self._note_rects = []
-        self._refresh_all()
+        def _do() -> None:
+            self._close_all_consoles()
+            self._close_all_config_dialogs()
+            self.manager.stop_all()
+            self.topo = Topology(name=f"lab_{len(self.topo.nodes) + 1}")
+            self.topo_path = None
+            self.lab_dir = PROJECTS_DIR / self.topo.name
+            self.manager = LabManager(self.topo, lab_dir=self.lab_dir, on_node_state=self._on_node_state_bg)
+            self.selected_node_id = None
+            self.selected_link_id = None
+            self.selected_note_idx = None
+            self._wire_src = None
+            self._note_rects = []
+            self._mark_dirty(False)
+            self._refresh_all()
+
+        self._confirm_discard(_do)
 
     def _load_path(self, path: Path) -> None:
-        self._close_all_consoles()
-        self.manager.stop_all()
-        self.topo = Topology.load(path)
-        self.topo_path = path if path.suffix.lower() != ".topo" else None
-        self.lab_dir = PROJECTS_DIR / self.topo.name
-        self.manager = LabManager(self.topo, lab_dir=self.lab_dir, on_node_state=self._on_node_state_bg)
-        self.selected_node_id = None
-        self.selected_link_id = None
-        self.selected_note_idx = None
-        self._wire_src = None
-        self._note_rects = []
-        self._reset_view()
-        self._refresh_all()
+        def _do() -> None:
+            self._close_all_consoles()
+            self._close_all_config_dialogs()
+            self.manager.stop_all()
+            self.topo = Topology.load(path)
+            self.topo_path = path if path.suffix.lower() != ".topo" else None
+            self.lab_dir = PROJECTS_DIR / self.topo.name
+            self.manager = LabManager(self.topo, lab_dir=self.lab_dir, on_node_state=self._on_node_state_bg)
+            self.selected_node_id = None
+            self.selected_link_id = None
+            self.selected_note_idx = None
+            self._wire_src = None
+            self._note_rects = []
+            self._mark_dirty(False)
+            self._reset_view()
+            self._refresh_all()
+
+        self._confirm_discard(_do)
 
     def _on_open_dialog(self) -> None:
         dlg = Gtk.FileDialog(title=self._tr("open"))
@@ -1391,16 +1984,28 @@ class EnspWindow(Gtk.ApplicationWindow):
                 f = d.open_finish(res)
                 if f:
                     self._load_path(Path(f.get_path()))
-            except Exception:
+            except GLib.Error:
                 pass
+            except Exception as exc:
+                log.warning("Failed to open topology: %s", exc)
+                self._set_status(f"Open error: {exc}")
 
         dlg.open(self, None, _done)
 
     def _on_save(self) -> None:
+        self.manager.sync_host_settings()
         if self.topo_path is not None:
-            self.topo.save(self.topo_path)
-            self._set_status(f"Saved {self.topo_path}")
+            try:
+                self.topo.save(self.topo_path)
+                self._mark_dirty(False)
+                self._set_status(f"Saved {self.topo_path}")
+            except Exception as exc:
+                self._set_status(f"Save error: {exc}")
             return
+        self._on_save_as()
+
+    def _on_save_as(self) -> None:
+        self.manager.sync_host_settings()
         dlg = Gtk.FileDialog(title=self._tr("save_as"))
         dlg.set_initial_name(f"{self.topo.name}.ensp.json")
 
@@ -1410,9 +2015,32 @@ class EnspWindow(Gtk.ApplicationWindow):
                 if f:
                     self.topo_path = Path(f.get_path())
                     self.topo.save(self.topo_path)
+                    self._mark_dirty(False)
                     self._set_status(f"Saved {self.topo_path}")
-            except Exception:
+            except GLib.Error:
                 pass
+            except Exception as exc:
+                log.warning("Failed to save topology: %s", exc)
+                self._set_status(f"Save error: {exc}")
+
+        dlg.save(self, None, _done)
+
+    def _on_export_topo(self) -> None:
+        self.manager.sync_host_settings()
+        dlg = Gtk.FileDialog(title=self._tr("export_topo"))
+        dlg.set_initial_name(f"{self.topo.name}.topo")
+
+        def _done(d, res):
+            try:
+                f = d.save_finish(res)
+                if f:
+                    out = self.topo.export_topo(Path(f.get_path()))
+                    self._set_status(f"Exported {out}")
+            except GLib.Error:
+                pass
+            except Exception as exc:
+                log.warning("Failed to export .topo: %s", exc)
+                self._set_status(f"Export error: {exc}")
 
         dlg.save(self, None, _done)
 
@@ -1432,7 +2060,7 @@ class EnspWindow(Gtk.ApplicationWindow):
     def _toggle_lang(self) -> None:
         self.lang = "en" if self.lang == "zh" else "zh"
         set_lang(self.lang)
-        self.set_title(self._tr("app_title"))
+        self._update_window_title()
         self.btn_new.set_label(self._tr("new_lab"))
         self.btn_open.set_label(self._tr("open"))
         self.btn_save.set_label(self._tr("save"))
@@ -1440,6 +2068,8 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.btn_start_all.set_label(self._tr("start_all"))
         self.btn_stop_all.set_label(self._tr("stop_all"))
         self.btn_delete.set_label(self._tr("delete_sel"))
+        self._btn_save_as.set_label(self._tr("save_as"))
+        self._btn_export_topo.set_label(self._tr("export_topo"))
         self._btn_reset_view.set_label(self._tr("zoom_reset"))
         self.btn_init_assets.set_label(self._tr("init_assets"))
         self.btn_init_assets.set_tooltip_text(self._tr("init_assets_tip"))
@@ -1449,6 +2079,8 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.btn_tool_note._tile_label.set_label(self._tr("tool_note"))  # type: ignore[attr-defined]
         for grp_key, exp in self._group_expanders:
             exp.set_label(self._tr(grp_key))
+        for dlg in list(self._config_dialogs.values()):
+            dlg.refresh_lang()
         self._refresh_all()
 
 
@@ -1463,7 +2095,18 @@ class EnspApp(Gtk.Application):
             self.win = EnspWindow(self, initial_file=self.initial_file)
 
             def _on_close_req(_w):
+                def _shutdown() -> None:
+                    self.win._dirty = False
+                    self.win._close_all_consoles()
+                    self.win._close_all_config_dialogs()
+                    self.win.manager.stop_all()
+                    self.win.close()
+
+                if self.win._dirty:
+                    self.win._confirm_discard(_shutdown)
+                    return True
                 self.win._close_all_consoles()
+                self.win._close_all_config_dialogs()
                 self.win.manager.stop_all()
                 return False
 

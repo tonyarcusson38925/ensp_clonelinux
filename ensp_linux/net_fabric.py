@@ -1,3 +1,4 @@
+import logging
 import socket
 import struct
 import threading
@@ -5,6 +6,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+
+log = logging.getLogger(__name__)
 
 
 def alloc_free_udp_port() -> int:
@@ -75,19 +78,24 @@ class NetFabric:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._endpoints: dict[tuple[str, str], PortEndpoint] = {}
-        self._udp_send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._udp_send_sock: socket.socket | None = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._running = False
         self._threads: list[threading.Thread] = []
         self._captures: dict[str, PcapWriter] = {}
 
     def start(self) -> None:
-        self._running = True
+        with self._lock:
+            if self._udp_send_sock is None or self._udp_send_sock.fileno() < 0:
+                self._udp_send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._running = True
 
     def stop(self) -> None:
         self._running = False
         with self._lock:
             eps = list(self._endpoints.values())
             caps = list(self._captures.values())
+            send_sock = self._udp_send_sock
+            self._udp_send_sock = None
             self._endpoints.clear()
             self._captures.clear()
         for ep in eps:
@@ -96,10 +104,11 @@ class NetFabric:
                     ep.udp_rx_sock.close()
                 except OSError:
                     pass
-        try:
-            self._udp_send_sock.close()
-        except OSError:
-            pass
+        if send_sock is not None:
+            try:
+                send_sock.close()
+            except OSError:
+                pass
         for cap in caps:
             cap.close()
 
@@ -186,6 +195,15 @@ class NetFabric:
             if ep_b and ep_b.peer is ep_a:
                 ep_b.peer = None
 
+    def disconnect_node(self, node_id: str) -> None:
+        with self._lock:
+            for (nid, _if_name), ep in list(self._endpoints.items()):
+                if nid == node_id:
+                    peer = ep.peer
+                    if peer is not None and peer.peer is ep:
+                        peer.peer = None
+                    ep.peer = None
+
     def send_from(self, node_id: str, if_name: str, frame: bytes) -> None:
         """Called by an in-process device (Switch/PC/Hub/FW) to transmit a frame onto the wire."""
         if len(frame) < 14:
@@ -218,17 +236,17 @@ class NetFabric:
             try:
                 cb(frame)
             except Exception:
-                pass
+                log.debug("Frame callback error on %s:%s", dest.node_id, dest.if_name, exc_info=True)
         elif rx_sock is not None and peer_addr is not None:
             try:
                 rx_sock.sendto(frame, peer_addr)
-            except OSError:
-                pass
-        elif tx_port:
+            except OSError as exc:
+                log.debug("UDP send to peer %s failed: %s", peer_addr, exc)
+        elif tx_port and self._udp_send_sock is not None:
             try:
                 self._udp_send_sock.sendto(frame, ("127.0.0.1", tx_port))
-            except OSError:
-                pass
+            except OSError as exc:
+                log.debug("UDP send to port %d failed: %s", tx_port, exc)
 
     def _udp_rx_loop(self, ep: PortEndpoint) -> None:
         sock = ep.udp_rx_sock
