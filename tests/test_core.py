@@ -55,15 +55,30 @@ class TestModelsAndTopology(unittest.TestCase):
         self.assertTrue(len(topos) > 0)
         for p in topos:
             raw = p.read_bytes()
-            txt = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw.decode("utf-8", errors="replace")
+            if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                txt = raw.decode("utf-16")
+            else:
+                try:
+                    txt = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    txt = raw.decode("gb18030")
             if txt.lstrip().startswith("<?xml"):
                 txt = txt[txt.find("?>") + 2 :]
             root = ET.fromstring(txt)
             xml_devs = len(root.findall("./devices/dev"))
             xml_pairs = len(root.findall("./lines/line/interfacePair"))
+            xml_shapes = len(root.findall("./shapes/shape"))
             topo = Topology.import_topo(p)
             self.assertEqual(len(topo.nodes), xml_devs, f"Node count mismatch in {p.name}")
             self.assertEqual(len(topo.links), xml_pairs, f"Link count mismatch in {p.name}")
+            self.assertEqual(len(topo.shapes), xml_shapes, f"Shape count mismatch in {p.name}")
+            for note in topo.notes:
+                self.assertNotIn("\ufffd", note.text, f"Replacement char in note of {p.name}")
+
+        sec = next((t for t in topos if "Security Authentication" in t.name), None)
+        if sec is not None:
+            sec_topo = Topology.import_topo(sec)
+            self.assertTrue(any("核心交换机" in n.text for n in sec_topo.notes))
 
         ospf = next((t for t in topos if "Lab 4-4" in t.name), topos[0])
         topo = Topology.import_topo(ospf)
@@ -75,6 +90,52 @@ class TestModelsAndTopology(unittest.TestCase):
             topo.export_topo(out)
             reimp = Topology.import_topo(out)
             self.assertEqual((reimp.nodes[0].x, reimp.nodes[0].y), (topo.nodes[0].x, topo.nodes[0].y))
+            self.assertEqual(len(reimp.shapes), len(topo.shapes))
+
+    def test_import_and_roundtrip_topo_shapes(self) -> None:
+        xml_text = (
+            '<?xml version="1.0" encoding="utf-8" ?>\n'
+            '<topo version="1.3.00.100"><devices/><lines/>'
+            '<shapes>'
+            '<shape type="1" filloption="1" color="16776960" upleftcorner="15,73" width="483" height="401" startpt="0,0" endpt="0,0" borderStyle="0" borderWidth="1" />'
+            '<shape type="2" filloption="0" color="16744448" upleftcorner="100,120" width="200" height="100" startpt="0,0" endpt="0,0" borderStyle="1" borderWidth="2" />'
+            '<shape type="0" filloption="0" color="255" upleftcorner="0,0" width="0" height="0" startpt="10,20" endpt="30,40" borderStyle="5" borderWidth="1" />'
+            '</shapes><txttips/></topo>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "shapes.topo"
+            p.write_text(xml_text, encoding="utf-8")
+            topo = Topology.import_topo(p)
+            self.assertEqual(len(topo.shapes), 3)
+            rect, ellipse, line = topo.shapes
+            self.assertEqual((rect.shape_type, rect.x, rect.y, rect.width, rect.height, rect.color), (1, 15.0, 73.0, 483.0, 401.0, 16776960))
+            self.assertEqual((ellipse.shape_type, ellipse.fill_option, ellipse.border_style), (2, 0, 1))
+            self.assertEqual((line.shape_type, line.start_x, line.start_y, line.end_x, line.end_y), (0, 10.0, 20.0, 30.0, 40.0))
+            out = Path(tmp) / "shapes_out.topo"
+            topo.export_topo(out)
+            reimp = Topology.import_topo(out)
+            self.assertEqual(reimp.shapes, topo.shapes)
+
+    def test_import_gb18030_topo_notes(self) -> None:
+        xml_text = (
+            '<?xml version="1.0" encoding="UNICODE" ?>\r\n'
+            '<topo version="1.3.00.100">'
+            '<devices>'
+            '<dev id="11111111-1111-1111-1111-111111111111" name="核心SW" model="S5700" cx="100" cy="100" />'
+            '</devices>'
+            '<lines/>'
+            '<txttips>'
+            '<txttip left="20" top="40" content="校园网&#x0D;&#x0A;任务要求：配置VLAN" />'
+            '</txttips>'
+            '</topo>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "gbk_lab.topo"
+            p.write_bytes(xml_text.encode("gb18030"))
+            topo = Topology.import_topo(p)
+            self.assertEqual(topo.nodes[0].name, "核心SW")
+            self.assertEqual(topo.notes[0].text, "校园网\r\n任务要求：配置VLAN")
+            self.assertNotIn("\ufffd", topo.notes[0].text)
 
     def test_com2_static_config_packet_layout(self) -> None:
         pkt = _build_static_config_packet(

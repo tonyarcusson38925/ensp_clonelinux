@@ -7,6 +7,22 @@ from pathlib import Path
 from .models import DEVICE_MODELS, DeviceModel, resolve_interface, resolve_model
 
 
+def _decode_topo_bytes(raw: bytes) -> str:
+    """Decode raw bytes from an eNSP .topo XML file (UTF-16, UTF-8, or GB18030/GBK)."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("gb18030")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
 def _new_uuid() -> str:
     return str(uuid.uuid4()).upper()
 
@@ -47,11 +63,38 @@ class LinkConfig:
     line_type: str = "Copper"
 
 
+def _parse_xy_pair(raw: str) -> tuple[float, float]:
+    parts = raw.split(",", 1)
+    if len(parts) != 2:
+        return 0.0, 0.0
+    try:
+        return float(parts[0].strip()), float(parts[1].strip())
+    except ValueError:
+        return 0.0, 0.0
+
+
 @dataclass
 class TextNote:
     x: float
     y: float
     text: str
+
+
+@dataclass
+class TopoShape:
+    shape_type: int = 1  # 0=line, 1=rect, 2=ellipse
+    x: float = 0.0
+    y: float = 0.0
+    width: float = 0.0
+    height: float = 0.0
+    start_x: float = 0.0
+    start_y: float = 0.0
+    end_x: float = 0.0
+    end_y: float = 0.0
+    fill_option: int = 1  # 0=outline only, 1=filled
+    color: int = 16776960  # Windows COLORREF 0x00BBGGRR
+    border_style: int = 0  # 0/5=solid, 1=dash, 2=dot, 3=dashdot, 4=dashdotdot
+    border_width: float = 1.0
 
 
 @dataclass
@@ -61,6 +104,7 @@ class Topology:
     nodes: list[NodeConfig] = field(default_factory=list)
     links: list[LinkConfig] = field(default_factory=list)
     notes: list[TextNote] = field(default_factory=list)
+    shapes: list[TopoShape] = field(default_factory=list)
 
     def resolve_node(self, name_or_id: str) -> NodeConfig:
         for n in self.nodes:
@@ -165,6 +209,7 @@ class Topology:
             "nodes": [asdict(n) for n in self.nodes],
             "links": [asdict(l) for l in self.links],
             "notes": [asdict(t) for t in self.notes],
+            "shapes": [asdict(s) for s in self.shapes],
         }
 
     @classmethod
@@ -175,6 +220,7 @@ class Topology:
             nodes=[NodeConfig(**n) for n in data.get("nodes", [])],
             links=[LinkConfig(**l) for l in data.get("links", [])],
             notes=[TextNote(**t) for t in data.get("notes", [])],
+            shapes=[TopoShape(**s) for s in data.get("shapes", [])],
         )
 
     def save(self, path: str | Path) -> Path:
@@ -198,11 +244,8 @@ class Topology:
         """Import a Huawei eNSP .topo XML file and resolve sibling startup configs."""
         p = Path(path)
         raw = p.read_bytes()
-        # Official eNSP files declare encoding="UNICODE" (UTF-8/ASCII or UTF-16)
-        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-            text = raw.decode("utf-16")
-        else:
-            text = raw.decode("utf-8", errors="replace")
+        # Official eNSP files declare encoding="UNICODE" (may be UTF-16, UTF-8, or GBK/GB18030)
+        text = _decode_topo_bytes(raw)
         # Strip misleading encoding="UNICODE" header for ElementTree
         if text.lstrip().startswith("<?xml"):
             idx = text.find("?>")
@@ -342,6 +385,38 @@ class Topology:
                     )
                 )
 
+        for sh in root.findall("./shapes/shape"):
+            sx, sy = _parse_xy_pair(sh.attrib.get("upleftcorner", "0,0"))
+            stx, sty = _parse_xy_pair(sh.attrib.get("startpt", "0,0"))
+            enx, eny = _parse_xy_pair(sh.attrib.get("endpt", "0,0"))
+            try:
+                shape_type = int(sh.attrib.get("type", "1"))
+                width = float(sh.attrib.get("width", "0"))
+                height = float(sh.attrib.get("height", "0"))
+                fill_option = int(sh.attrib.get("filloption", "1"))
+                color = int(sh.attrib.get("color", "16776960"))
+                border_style = int(sh.attrib.get("borderStyle", "0"))
+                border_width = float(sh.attrib.get("borderWidth", "1"))
+            except ValueError:
+                continue
+            topo.shapes.append(
+                TopoShape(
+                    shape_type=shape_type,
+                    x=sx,
+                    y=sy,
+                    width=width,
+                    height=height,
+                    start_x=stx,
+                    start_y=sty,
+                    end_x=enx,
+                    end_y=eny,
+                    fill_option=fill_option,
+                    color=color,
+                    border_style=border_style,
+                    border_width=border_width,
+                )
+            )
+
         for tip in root.findall("./txttips/txttip"):
             content = tip.attrib.get("content", "").strip()
             if content:
@@ -404,7 +479,22 @@ class Topology:
                 tarIndex=str(dst_idx),
             )
 
-        ET.SubElement(root, "shapes")
+        shapes_el = ET.SubElement(root, "shapes")
+        for s in self.shapes:
+            ET.SubElement(
+                shapes_el,
+                "shape",
+                type=str(s.shape_type),
+                filloption=str(s.fill_option),
+                color=str(s.color),
+                upleftcorner=f"{int(round(s.x))},{int(round(s.y))}",
+                width=str(int(round(s.width))),
+                height=str(int(round(s.height))),
+                startpt=f"{int(round(s.start_x))},{int(round(s.start_y))}",
+                endpt=f"{int(round(s.end_x))},{int(round(s.end_y))}",
+                borderStyle=str(s.border_style),
+                borderWidth=str(int(round(s.border_width))),
+            )
         tips_el = ET.SubElement(root, "txttips")
         for note in self.notes:
             ET.SubElement(

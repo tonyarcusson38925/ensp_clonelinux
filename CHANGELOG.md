@@ -2,6 +2,20 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.5] - 2026-12-23
+
+### Added
+- **`.topo` 区划框（`<shapes>`）完整导入/导出与画布渲染**：新增 `TopoShape` 数据结构与 `Topology.shapes` 字段（兼容旧版不含 `shapes` 的 `.ensp.json`），支持矩形（`type=1`）、椭圆（`type=2`）、直线（`type=0`）、Windows `COLORREF` 颜色、填充选项、边框线宽与虚线/点线样式，并在深色画布背景网格之上、连线/注释/设备之下按 XML 顺序绘制；纯黑装饰线（`type=0, color=0`）自动提亮为浅灰蓝以适配深色主题。
+
+### Fixed
+- **GBK/GB18030 `.topo` 文件中文乱码**：新增 `_decode_topo_bytes()`，按 `UTF-16 BOM -> UTF-8 BOM -> 严格 UTF-8 -> GB18030` 顺序解码 `.topo` XML，修复声明 `encoding="UNICODE"` 但实际为 GBK/GB18030 编码的拓扑（含 4 个官方示例及实训拓扑）导入后出现乱码/替换符的问题。
+- **画布中文显示方框（豆腐块）**：画布文本测量与绘制从 Cairo 简易 API（`cr.show_text` / `cr.text_extents`）迁移至 `PangoCairo`，启用 fontconfig 字体回退以正常渲染中文注释、设备名、接口标签与主机 IP 角标。
+
+### Tests
+- 新增 `test_import_gb18030_topo_notes`、`test_import_and_roundtrip_topo_shapes` 与 `test_canvas_renders_cjk_notes_with_pango`，并在 `test_import_official_example_topo` 中补充内置示例的 `shapes` 数量及注释无替换符校验（共 23 项全部通过）。
+
+---
+
 ## [0.2.4] - 2026-12-21
 
 ### Added

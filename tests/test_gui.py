@@ -177,3 +177,26 @@ class TestGui(unittest.TestCase):
             win._close_all_consoles()
             win.manager.stop_all()
             win.destroy()
+
+    def test_canvas_renders_cjk_notes_with_pango(self) -> None:
+        import cairo
+
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            self.skipTest("No graphical display available")
+        win = EnspWindow(self._get_app())
+        try:
+            win._add_node_from_palette("S5700", x=180.0, y=180.0)
+            win.topo.notes.append(TextNote(x=20.0, y=20.0, text="校园网\r\n任务要求：VLAN 10"))
+            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 640, 480)
+            cr = cairo.Context(surface)
+            win._draw_canvas(win.canvas, cr, 640, 480)
+            self.assertEqual(len(win._note_rects), 1)
+            rx, ry, rw, rh = win._note_rects[0]
+            self.assertGreater(rw, 60.0)
+            self.assertGreater(rh, 20.0)
+            self.assertEqual(win._hit_note(rx + 10.0, ry + 10.0), 0)
+        finally:
+            win._close_all_config_dialogs()
+            win._close_all_consoles()
+            win.manager.stop_all()
+            win.destroy()

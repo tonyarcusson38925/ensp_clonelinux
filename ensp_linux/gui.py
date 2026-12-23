@@ -12,10 +12,11 @@ log = logging.getLogger(__name__)
 import gi
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("PangoCairo", "1.0")
 gi.require_version("Rsvg", "2.0")
 gi.require_version("Vte", "3.91")
 
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango, Rsvg, Vte  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango, PangoCairo, Rsvg, Vte  # noqa: E402
 
 from .app_icon import APP_ID
 from .assets import assets_ready, init_assets
@@ -1532,6 +1533,70 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.pan_y = 0.0
         self.canvas.queue_draw()
 
+    def _make_pango_layout(self, cr, text: str, font_size: float, *, line_spacing: float = 0.0) -> Pango.Layout:
+        """Create a PangoCairo layout with fontconfig fallback (supports CJK glyphs)."""
+        layout = PangoCairo.create_layout(cr)
+        desc = Pango.FontDescription()
+        desc.set_family("Sans")
+        desc.set_absolute_size(font_size * Pango.SCALE)
+        layout.set_font_description(desc)
+        if line_spacing:
+            layout.set_spacing(int(line_spacing * Pango.SCALE))
+        layout.set_text(text, -1)
+        return layout
+
+    def _draw_shapes(self, cr) -> None:
+        """Render eNSP .topo zone shapes (lines, rectangles, ellipses) behind topology elements."""
+        dash_map = {
+            1: [6.0, 4.0],
+            2: [2.0, 3.0],
+            3: [6.0, 3.0, 2.0, 3.0],
+            4: [6.0, 3.0, 2.0, 3.0, 2.0, 3.0],
+        }
+        for shape in self.topo.shapes:
+            # Windows COLORREF is 0x00BBGGRR
+            r = (shape.color & 0xFF) / 255.0
+            g = ((shape.color >> 8) & 0xFF) / 255.0
+            b = ((shape.color >> 16) & 0xFF) / 255.0
+            lw = max(1.0, shape.border_width)
+
+            cr.save()
+            dashes = dash_map.get(shape.border_style)
+            if dashes:
+                cr.set_dash(dashes, 0)
+            cr.set_line_width(lw)
+
+            if shape.shape_type == 0:
+                if shape.color == 0:
+                    cr.set_source_rgba(0.62, 0.70, 0.80, 0.65)
+                else:
+                    cr.set_source_rgba(r, g, b, 0.72)
+                cr.move_to(shape.start_x, shape.start_y)
+                cr.line_to(shape.end_x, shape.end_y)
+                cr.stroke()
+                cr.restore()
+                continue
+
+            if shape.width <= 0.0 or shape.height <= 0.0:
+                cr.restore()
+                continue
+
+            if shape.shape_type == 2:
+                cr.save()
+                cr.translate(shape.x + shape.width / 2.0, shape.y + shape.height / 2.0)
+                cr.scale(shape.width / 2.0, shape.height / 2.0)
+                cr.arc(0.0, 0.0, 1.0, 0.0, math.tau)
+                cr.restore()
+            else:
+                cr.rectangle(shape.x, shape.y, shape.width, shape.height)
+
+            if shape.fill_option != 0:
+                cr.set_source_rgba(r, g, b, 0.14)
+                cr.fill_preserve()
+            cr.set_source_rgba(r, g, b, 0.58)
+            cr.stroke()
+            cr.restore()
+
     def _draw_canvas(self, _area, cr, width: int, height: int) -> None:
         cr.set_source_rgb(0.08, 0.11, 0.16)
         cr.rectangle(0, 0, width, height)
@@ -1556,6 +1621,9 @@ class EnspWindow(Gtk.ApplicationWindow):
             cr.move_to(min_x, gy)
             cr.line_to(max_x, gy)
         cr.stroke()
+
+        # Draw zone/region shapes behind links, notes, and nodes
+        self._draw_shapes(cr)
 
         node_map = {n.id: n for n in self.topo.nodes}
         # Draw links
@@ -1593,23 +1661,23 @@ class EnspWindow(Gtk.ApplicationWindow):
                     b_short = resolve_interface(nb.model_def(), link.b_if).short
                 except ValueError:
                     b_short = link.b_if
-                cr.set_font_size(10.0)
                 for lx, ly, if_txt in (
                     (na.x + ux * d_off, na.y + uy * d_off, a_short),
                     (nb.x - ux * d_off, nb.y - uy * d_off, b_short),
                 ):
-                    ext = cr.text_extents(if_txt)
-                    pad_x, pad_y = 3.5, 2.0
-                    rx = lx - ext.width / 2 - pad_x
-                    ry = ly - ext.height / 2 - pad_y
-                    rw = ext.width + pad_x * 2
-                    rh = ext.height + pad_y * 2
+                    layout = self._make_pango_layout(cr, if_txt, 10.0)
+                    _, logical = layout.get_pixel_extents()
+                    pad_x, pad_y = 3.5, 1.5
+                    rx = lx - logical.width / 2 - pad_x
+                    ry = ly - logical.height / 2 - pad_y
+                    rw = logical.width + pad_x * 2
+                    rh = logical.height + pad_y * 2
                     cr.set_source_rgba(0.06, 0.09, 0.14, 0.88)
                     cr.rectangle(rx, ry, rw, rh)
                     cr.fill()
                     cr.set_source_rgb(0.86, 0.91, 0.97)
-                    cr.move_to(lx - ext.width / 2, ly + ext.height / 2 - 1)
-                    cr.show_text(if_txt)
+                    cr.move_to(lx - logical.width / 2, ly - logical.height / 2)
+                    PangoCairo.show_layout(cr, layout)
 
             if link.id in self._capturing_links:
                 mx = (na.x + nb.x) / 2
@@ -1632,14 +1700,13 @@ class EnspWindow(Gtk.ApplicationWindow):
                 cr.restore()
 
         # Draw text notes (top-left anchored to match .topo txttip left/top)
-        cr.set_font_size(11.5)
         self._note_rects = []
         for idx, note in enumerate(self.topo.notes):
-            lines = note.text.splitlines() or [""]
-            max_w = max((cr.text_extents(line).width for line in lines), default=20.0)
-            line_h = 15.0
+            note_text = "\n".join(note.text.splitlines()) if note.text else ""
+            layout = self._make_pango_layout(cr, note_text, 11.5, line_spacing=2.5)
+            _, logical = layout.get_pixel_extents()
             rx, ry = note.x - 4.0, note.y - 2.0
-            rw, rh = max(24.0, max_w + 8.0), len(lines) * line_h + 4.0
+            rw, rh = max(24.0, logical.width + 8.0), max(16.0, logical.height + 4.0)
             self._note_rects.append((rx, ry, rw, rh))
 
             if idx == self.selected_note_idx:
@@ -1655,9 +1722,8 @@ class EnspWindow(Gtk.ApplicationWindow):
                 cr.restore()
 
             cr.set_source_rgba(0.95, 0.88, 0.55, 0.95)
-            for lidx, line in enumerate(lines):
-                cr.move_to(note.x, note.y + 11.5 + lidx * line_h)
-                cr.show_text(line)
+            cr.move_to(note.x, note.y)
+            PangoCairo.show_layout(cr, layout)
 
         # Draw nodes
         wire_src_id = self._wire_src[0] if self._wire_src else None
@@ -1693,11 +1759,11 @@ class EnspWindow(Gtk.ApplicationWindow):
             cr.fill()
 
             # Name label placed cleanly below selection ring
-            cr.set_font_size(12.5)
-            ext = cr.text_extents(node.name)
+            name_layout = self._make_pango_layout(cr, node.name, 12.5)
+            _, n_logical = name_layout.get_pixel_extents()
             cr.set_source_rgb(0.95, 0.97, 1.0)
-            cr.move_to(node.x - ext.width / 2, node.y + 45)
-            cr.show_text(node.name)
+            cr.move_to(node.x - n_logical.width / 2, node.y + 34)
+            PangoCairo.show_layout(cr, name_layout)
 
             # Subtle IPv4 badge for configured PC / Server hosts
             if m.backend in ("native_pc", "native_server"):
@@ -1709,11 +1775,11 @@ class EnspWindow(Gtk.ApplicationWindow):
                     hpre = int(node.settings.get("prefix", 24) or 24)
                 if hip:
                     ip_txt = f"{hip}/{hpre}"
-                    cr.set_font_size(9.5)
-                    iext = cr.text_extents(ip_txt)
+                    ip_layout = self._make_pango_layout(cr, ip_txt, 9.5)
+                    _, i_logical = ip_layout.get_pixel_extents()
                     cr.set_source_rgba(0.64, 0.80, 0.96, 0.9)
-                    cr.move_to(node.x - iext.width / 2, node.y + 58)
-                    cr.show_text(ip_txt)
+                    cr.move_to(node.x - i_logical.width / 2, node.y + 49)
+                    PangoCairo.show_layout(cr, ip_layout)
 
         if self._drop_hover is not None:
             hx, hy = self._drop_hover
