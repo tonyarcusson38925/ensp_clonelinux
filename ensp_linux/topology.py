@@ -1,10 +1,131 @@
+import ipaddress
 import json
+import re
 import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .models import DEVICE_MODELS, DeviceModel, resolve_interface, resolve_model
+
+
+def _update_win_ensp_host_settings(
+    model_name: str,
+    mac: str,
+    settings: dict,
+    raw_settings: str = "",
+) -> str:
+    """Update owned IPv4/DHCP/DNS/MAC flags inside Windows eNSP settings while preserving all others."""
+    ip = str(settings.get("ip", "") or "0.0.0.0")
+    prefix = int(settings.get("prefix", 24) or 24)
+    try:
+        mask = str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}").netmask) if ip != "0.0.0.0" else "0.0.0.0"
+    except ValueError:
+        mask = "0.0.0.0"
+    gw = str(settings.get("gateway", "") or "0.0.0.0")
+    dns_parts = [p.strip() for p in str(settings.get("dns", "") or "").split(",") if p.strip()]
+    dns1 = dns_parts[0] if dns_parts else "0.0.0.0"
+    dns2 = dns_parts[1] if len(dns_parts) > 1 else "0.0.0.0"
+    mac_dash = (mac or "00:e0:fc:00:00:01").replace(":", "-").upper()
+    dhcp_flag = "1" if str(settings.get("ip_mode", "static") or "static").lower() == "dhcp" else "0"
+
+    if raw_settings and ("-simpc_" in raw_settings or "-ipaddr" in raw_settings):
+        if model_name == "Server":
+            srv_mask = mask if ip != "0.0.0.0" else "255.255.255.0"
+            updates = {
+                "eth": mac_dash,
+                "ipaddr": ip,
+                "ipmask": srv_mask,
+                "gateway": gw,
+                "ipv4dns": dns1,
+            }
+        else:
+            updates = {
+                "simpc_ip": ip,
+                "simpc_mask": mask,
+                "simpc_gateway": gw,
+                "simpc_mac": mac_dash,
+                "simpc_dns1": dns1,
+                "simpc_dns2": dns2,
+                "simpc_dhcp_state": dhcp_flag,
+            }
+        out = raw_settings
+        for key, val in updates.items():
+            pat = re.compile(rf"(-{re.escape(key)}\s+)([^\s]+)")
+            if pat.search(out):
+                out = pat.sub(lambda m, v=val: f"{m.group(1)}{v}", out, count=1)
+            else:
+                out = f"{out.rstrip()} -{key} {val} "
+        return out
+
+    return _format_win_ensp_host_settings(model_name, mac, settings)
+
+
+def _format_win_ensp_host_settings(model_name: str, mac: str, settings: dict) -> str:
+    """Serialize PC/Server settings in Windows eNSP CLI-flag format."""
+    ip = str(settings.get("ip", "") or "0.0.0.0")
+    prefix = int(settings.get("prefix", 24) or 24)
+    try:
+        mask = str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}").netmask) if ip != "0.0.0.0" else "0.0.0.0"
+    except ValueError:
+        mask = "0.0.0.0"
+    gw = str(settings.get("gateway", "") or "0.0.0.0")
+    dns_parts = [p.strip() for p in str(settings.get("dns", "") or "").split(",") if p.strip()]
+    dns1 = dns_parts[0] if dns_parts else "0.0.0.0"
+    dns2 = dns_parts[1] if len(dns_parts) > 1 else "0.0.0.0"
+    mac_dash = (mac or "00:e0:fc:00:00:01").replace(":", "-").upper()
+    if model_name == "Server":
+        srv_mask = mask if ip != "0.0.0.0" else "255.255.255.0"
+        return (
+            f"-domain 0 -eth {mac_dash} -ipaddr {ip} -ipmask {srv_mask} -gateway {gw} "
+            f"-ipv6addr 2000::2 -ipv6gateway 2000::1 -prefixlen 64 "
+            f"-ipv4dns {dns1} -ipv6dns 3000::1 -dnslist NULL"
+        )
+    dhcp_flag = 1 if str(settings.get("ip_mode", "static") or "static").lower() == "dhcp" else 0
+    return (
+        f" -simpc_ip {ip}  -simpc_mask {mask}  -simpc_gateway {gw}  -simpc_mac {mac_dash}  "
+        f"-simpc_mc_dstip 0.0.0.0  -simpc_mc_dstmac 00-00-00-00-00-00  "
+        f"-simpc_dns1 {dns1}  -simpc_dns2 {dns2}  -simpc_ipv6 ::  -simpc_prefix 128  "
+        f"-simpc_gatewayv6 ::  -simpc_dhcp_state {dhcp_flag}  -simpc_dhcpv6_state 0  "
+        f"-simpc_dns_auto_state 0  -simpc_igmp_version 1  -simpc_group_ip_start 0.0.0.0  "
+        f"-simpc_src_ip_start 0.0.0.0  -simpc_group_num 0  -simpc_group_step 0  "
+        f"-simpc_src_num 0  -simpc_src_step 0  -simpc_type MODE_IS_INCLUDE "
+    )
+
+
+def _parse_win_ensp_host_settings(raw: str) -> dict:
+    """Parse Windows eNSP PC (-simpc_*) or Server (-ipaddr) settings flags."""
+    pairs = dict(re.findall(r"-([a-zA-Z0-9_]+)\s+([^\s]+)", raw))
+    out: dict = {}
+    if "simpc_dhcp_state" in pairs:
+        if pairs["simpc_dhcp_state"] == "1":
+            out["ip_mode"] = "dhcp"
+        ip = pairs.get("simpc_ip", "")
+        mask = pairs.get("simpc_mask", "")
+        gw = pairs.get("simpc_gateway", "")
+        dns_vals = [d for d in (pairs.get("simpc_dns1", ""), pairs.get("simpc_dns2", "")) if d and d != "0.0.0.0"]
+    elif "ipaddr" in pairs:
+        ip = pairs.get("ipaddr", "")
+        mask = pairs.get("ipmask", "")
+        gw = pairs.get("gateway", "")
+        d1 = pairs.get("ipv4dns", "")
+        dns_vals = [d1] if d1 and d1 != "0.0.0.0" else []
+    else:
+        return out
+
+    if ip and ip != "0.0.0.0":
+        try:
+            net_mask = mask if (mask and mask != "0.0.0.0") else "255.255.255.0"
+            iface = ipaddress.IPv4Interface(f"{ip}/{net_mask}")
+            out["ip"] = str(iface.ip)
+            out["prefix"] = iface.network.prefixlen
+        except ValueError:
+            pass
+    if gw and gw != "0.0.0.0":
+        out["gateway"] = gw
+    if dns_vals:
+        out["dns"] = ", ".join(dns_vals)
+    return out
 
 
 def _decode_topo_bytes(raw: bytes) -> str:
@@ -48,6 +169,9 @@ class NodeConfig:
     ftp_port: int = 0
     startup_cfg: str = ""
     settings: dict = field(default_factory=dict)
+    raw_settings: str = ""
+    raw_slots: list[dict] = field(default_factory=list)
+    extra_dev_attrs: dict[str, str] = field(default_factory=dict)
 
     def model_def(self) -> DeviceModel:
         return resolve_model(self.model)
@@ -61,6 +185,7 @@ class LinkConfig:
     b_node: str
     b_if: str
     line_type: str = "Copper"
+    extra_attrs: dict[str, str] = field(default_factory=dict)
 
 
 def _parse_xy_pair(raw: str) -> tuple[float, float]:
@@ -78,6 +203,7 @@ class TextNote:
     x: float
     y: float
     text: str
+    extra_attrs: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -105,6 +231,7 @@ class Topology:
     links: list[LinkConfig] = field(default_factory=list)
     notes: list[TextNote] = field(default_factory=list)
     shapes: list[TopoShape] = field(default_factory=list)
+    topo_version: str = "1.3.00.100"
 
     def resolve_node(self, name_or_id: str) -> NodeConfig:
         for n in self.nodes:
@@ -206,6 +333,7 @@ class Topology:
         return {
             "name": self.name,
             "version": self.version,
+            "topo_version": self.topo_version,
             "nodes": [asdict(n) for n in self.nodes],
             "links": [asdict(l) for l in self.links],
             "notes": [asdict(t) for t in self.notes],
@@ -217,6 +345,7 @@ class Topology:
         return cls(
             name=data.get("name", "untitled"),
             version=int(data.get("version", 1)),
+            topo_version=str(data.get("topo_version", "1.3.00.100")),
             nodes=[NodeConfig(**n) for n in data.get("nodes", [])],
             links=[LinkConfig(**l) for l in data.get("links", [])],
             notes=[TextNote(**t) for t in data.get("notes", [])],
@@ -252,8 +381,9 @@ class Topology:
             if idx != -1:
                 text = text[idx + 2 :]
         root = ET.fromstring(text)
-        topo = cls(name=p.stem)
+        topo = cls(name=p.stem, topo_version=root.attrib.get("version", "1.3.00.100"))
 
+        _KNOWN_DEV_ATTRS = {"id", "name", "model", "settings", "system_mac", "cx", "cy", "edit_left", "edit_top"}
         dev_if_index_map: dict[str, list[str]] = {}
         for dev in root.findall("./devices/dev"):
             dev_id = dev.attrib.get("id", _new_uuid())
@@ -274,7 +404,8 @@ class Topology:
             mac = dev.attrib.get("system_mac", "").replace("-", ":").lower()
             if not mac:
                 mac = topo._next_mac()
-            raw_settings = dev.attrib.get("settings", "").strip()
+            raw_settings_attr = dev.attrib.get("settings", "")
+            raw_settings = raw_settings_attr.strip()
             settings: dict = {}
             if raw_settings.startswith("{"):
                 try:
@@ -283,23 +414,27 @@ class Topology:
                         settings = parsed
                 except json.JSONDecodeError:
                     settings = {}
-            elif "-simpc_dhcp_state 1" in raw_settings:
-                settings = {"ip_mode": "dhcp"}
+            elif raw_settings:
+                settings = _parse_win_ensp_host_settings(raw_settings)
 
-            # Build cumulative logical slot names from <slot><interface .../> tags
+            # Build cumulative logical slot names and preserve exact Windows <slot> elements
             idx_names: list[str] = []
             type_counts: dict[str, int] = {}
+            raw_slots: list[dict] = []
             for slot in dev.findall("./slot"):
+                slot_if_list: list[dict] = []
                 for iface_el in slot.findall("./interface"):
+                    slot_if_list.append(dict(iface_el.attrib))
                     iname = iface_el.attrib.get("interfacename", "Ethernet")
                     cnt = int(iface_el.attrib.get("count", "0"))
                     base_idx = type_counts.get(iname, 0)
                     for k in range(cnt):
                         idx_names.append(f"{iname}0/0/{base_idx + k}")
                     type_counts[iname] = base_idx + cnt
+                raw_slots.append({"attrib": dict(slot.attrib), "interfaces": slot_if_list})
             dev_if_index_map[dev_id] = idx_names
 
-            # Locate sibling vrpcfg.zip or vrpcfg.cfg if present
+            # Locate sibling vrpcfg.zip / vrpcfg.cfg / flash.efz
             startup_cfg = ""
             dev_dir = p.parent / dev_id
             if dev_dir.is_dir():
@@ -308,6 +443,9 @@ class Topology:
                     if cand_file.exists():
                         startup_cfg = str(cand_file)
                         break
+
+            extra_dev_attrs = {k: v for k, v in dev.attrib.items() if k not in _KNOWN_DEV_ATTRS}
+            preserved_raw_settings = raw_settings_attr if (raw_settings and not raw_settings.startswith("{")) else ""
 
             topo.nodes.append(
                 NodeConfig(
@@ -319,6 +457,9 @@ class Topology:
                     mac=mac,
                     startup_cfg=startup_cfg,
                     settings=settings,
+                    raw_settings=preserved_raw_settings,
+                    raw_slots=raw_slots,
+                    extra_dev_attrs=extra_dev_attrs,
                 )
             )
 
@@ -361,6 +502,10 @@ class Topology:
                 pass
             if has_eth8 and "Ethernet0/0/8" not in used:
                 return "Ethernet0/0/8"
+            if model_def.slot_info and 0 <= slot_idx < len(ifaces):
+                cand = ifaces[slot_idx].name
+                if cand not in used:
+                    return cand
             return next((i.name for i in ifaces if i.name not in used), None)
 
         for line in root.findall("./lines/line"):
@@ -373,10 +518,37 @@ class Topology:
                 dst_idx = int(pair.attrib.get("tarIndex", "0"))
                 line_name = pair.attrib.get("lineName", "Copper")
 
-                a_if = _pick_imported_if(src_id, src_idx)
-                b_if = _pick_imported_if(dst_id, dst_idx)
+                a_if = None
+                src_if_name = pair.attrib.get("srcIfName", "").strip()
+                if src_if_name:
+                    try:
+                        cand = resolve_interface(node_by_id[src_id].model_def(), src_if_name).name
+                        if cand not in topo.used_interfaces(src_id):
+                            a_if = cand
+                    except ValueError:
+                        pass
+                if a_if is None:
+                    a_if = _pick_imported_if(src_id, src_idx)
+
+                b_if = None
+                dst_if_name = pair.attrib.get("tarIfName", "").strip()
+                if dst_if_name:
+                    try:
+                        cand = resolve_interface(node_by_id[dst_id].model_def(), dst_if_name).name
+                        if cand not in topo.used_interfaces(dst_id):
+                            b_if = cand
+                    except ValueError:
+                        pass
+                if b_if is None:
+                    b_if = _pick_imported_if(dst_id, dst_idx)
+
                 if a_if is None or b_if is None:
                     continue
+                extra_pair = {
+                    k: v
+                    for k, v in pair.attrib.items()
+                    if k not in ("lineName", "srcIndex", "tarIndex", "srcIfName", "tarIfName")
+                }
                 topo.links.append(
                     LinkConfig(
                         id=_new_uuid(),
@@ -385,6 +557,7 @@ class Topology:
                         b_node=dst_id,
                         b_if=b_if,
                         line_type=line_name,
+                        extra_attrs=extra_pair,
                     )
                 )
 
@@ -423,46 +596,83 @@ class Topology:
         for tip in root.findall("./txttips/txttip"):
             content = tip.attrib.get("content", "").strip()
             if content:
+                extra_tip = {k: v for k, v in tip.attrib.items() if k not in ("left", "top", "content")}
                 topo.notes.append(
                     TextNote(
                         x=float(tip.attrib.get("left", "100")),
                         y=float(tip.attrib.get("top", "100")),
                         text=content,
+                        extra_attrs=extra_tip,
                     )
                 )
         return topo
 
     def export_topo(self, path: str | Path) -> Path:
+        import shutil
+
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        root = ET.Element("topo", version="1.2.00.390")
+        root = ET.Element("topo", version=self.topo_version or "1.3.00.100")
         devs_el = ET.SubElement(root, "devices")
         for idx, n in enumerate(self.nodes):
             m = n.model_def()
             mac_ensp = n.mac.replace(":", "-").upper()
-            dev_el = ET.SubElement(
-                devs_el,
-                "dev",
-                id=n.id,
-                name=n.name,
-                poe="0",
-                model=n.model,
-                settings=json.dumps(n.settings, ensure_ascii=False) if n.settings else "",
-                system_mac=mac_ensp,
-                com_port=str(2000 + idx),
-                bootmode="0",
-                cx=f"{max(0.0, n.x - 27.0):.6f}",
-                cy=f"{max(0.0, n.y - 27.0):.6f}",
-                edit_left=str(int(n.x)),
-                edit_top=str(int(n.y + 27.0)),
-            )
-            slot_el = ET.SubElement(dev_el, "slot", number="slot17", isMainBoard="1")
-            ge_cnt = sum(1 for i in m.interfaces if i.name.startswith("GE"))
-            eth_cnt = sum(1 for i in m.interfaces if i.name.startswith("Ethernet"))
-            if ge_cnt:
-                ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="GE", count=str(ge_cnt))
-            if eth_cnt:
-                ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="Ethernet", count=str(eth_cnt))
+            if m.backend in ("native_pc", "native_server"):
+                settings_attr = _update_win_ensp_host_settings(m.model, n.mac, n.settings, n.raw_settings)
+            elif n.raw_settings:
+                settings_attr = n.raw_settings
+            else:
+                settings_attr = ""
+            dev_attrs = {
+                "id": n.id,
+                "name": n.name,
+                "poe": n.extra_dev_attrs.get("poe", "0"),
+                "model": n.model,
+                "settings": settings_attr,
+                "system_mac": mac_ensp,
+                "com_port": n.extra_dev_attrs.get("com_port", str(2000 + idx)),
+                "bootmode": n.extra_dev_attrs.get("bootmode", "0"),
+                "cx": f"{max(0.0, n.x - 27.0):.6f}",
+                "cy": f"{max(0.0, n.y - 27.0):.6f}",
+                "edit_left": str(int(n.x)),
+                "edit_top": str(int(n.y + 27.0)),
+            }
+            for k, v in n.extra_dev_attrs.items():
+                if k not in dev_attrs:
+                    dev_attrs[k] = v
+            dev_el = ET.SubElement(devs_el, "dev", **dev_attrs)
+
+            # Copy external startup config into Windows eNSP sibling folder <topo_dir>/<node_id>/
+            if n.startup_cfg:
+                sc_path = Path(n.startup_cfg)
+                dst_dir = p.parent / n.id
+                dst_file = dst_dir / sc_path.name
+                if sc_path.is_file() and sc_path.resolve() != dst_file.resolve() and not dst_file.exists():
+                    try:
+                        dst_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(sc_path, dst_file)
+                    except OSError:
+                        pass
+
+            # Preserve exact Windows <slot> elements if imported; otherwise synthesize standard layout
+            if n.raw_slots:
+                for sl in n.raw_slots:
+                    sl_el = ET.SubElement(dev_el, "slot", **sl.get("attrib", {}))
+                    for if_attr in sl.get("interfaces", []):
+                        ET.SubElement(sl_el, "interface", **if_attr)
+            else:
+                main_ge = sum(1 for i in m.interfaces if i.name.startswith("GE0/0/"))
+                other_ge = sum(1 for i in m.interfaces if i.name.startswith("GE") and not i.name.startswith("GE0/0/"))
+                eth_cnt = sum(1 for i in m.interfaces if i.name.startswith("Ethernet"))
+                slot_el = ET.SubElement(dev_el, "slot", number="slot17", isMainBoard="1")
+                if main_ge:
+                    ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="GE", count=str(main_ge))
+                if eth_cnt:
+                    ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="Ethernet", count=str(eth_cnt))
+                if other_ge:
+                    ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="GE", count=str(other_ge))
+                for slot_idx, card_type in m.slot_info:
+                    ET.SubElement(dev_el, "slot", isMainBoard="0", id=str(slot_idx), type=str(card_type))
 
         node_map = {n.id: n for n in self.nodes}
         lines_el = ET.SubElement(root, "lines")
@@ -474,13 +684,15 @@ class Topology:
             src_idx = next((i for i, iface in enumerate(na.model_def().interfaces) if iface.name == l.a_if), 0)
             dst_idx = next((i for i, iface in enumerate(nb.model_def().interfaces) if iface.name == l.b_if), 0)
             line_el = ET.SubElement(lines_el, "line", srcDeviceID=na.id, destDeviceID=nb.id)
-            ET.SubElement(
-                line_el,
-                "interfacePair",
-                lineName=l.line_type,
-                srcIndex=str(src_idx),
-                tarIndex=str(dst_idx),
-            )
+            pair_attrs = {
+                "lineName": l.line_type,
+                "srcIndex": str(src_idx),
+                "tarIndex": str(dst_idx),
+            }
+            for k, v in l.extra_attrs.items():
+                if k not in pair_attrs:
+                    pair_attrs[k] = v
+            ET.SubElement(line_el, "interfacePair", **pair_attrs)
 
         shapes_el = ET.SubElement(root, "shapes")
         for s in self.shapes:
@@ -500,14 +712,19 @@ class Topology:
             )
         tips_el = ET.SubElement(root, "txttips")
         for note in self.notes:
-            ET.SubElement(
-                tips_el,
-                "txttip",
-                left=str(int(note.x)),
-                top=str(int(note.y)),
-                content=note.text,
-            )
+            tip_attrs = {
+                "left": str(int(note.x)),
+                "top": str(int(note.y)),
+                "content": note.text,
+            }
+            for k, v in note.extra_attrs.items():
+                if k not in tip_attrs:
+                    tip_attrs[k] = v
+            ET.SubElement(tips_el, "txttip", **tip_attrs)
 
+        ET.indent(root, space="    ")
         xml_body = ET.tostring(root, encoding="unicode")
-        p.write_text('<?xml version="1.0" encoding="utf-8" ?>\n' + xml_body + "\n", encoding="utf-8")
+        full_xml = '<?xml version="1.0" encoding="UNICODE" ?>\r\n' + xml_body.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n"
+        # Windows eNSP (V100R003C00) decodes encoding="UNICODE" .topo files as GB18030/CP936.
+        p.write_bytes(full_xml.encode("gb18030", errors="replace"))
         return p

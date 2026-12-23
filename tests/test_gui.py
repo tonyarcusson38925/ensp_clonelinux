@@ -85,6 +85,7 @@ class TestGui(unittest.TestCase):
             self.assertIn(pc.id, win._console_windows)
             cwin = win._console_windows[pc.id]
             self.assertIsInstance(cwin, ConsoleWindow)
+            self.assertIsNone(cwin.get_transient_for())
             self.assertEqual(
                 cwin.console.term.get_property("backspace-binding"),
                 Vte.EraseBinding.ASCII_BACKSPACE,
@@ -105,6 +106,7 @@ class TestGui(unittest.TestCase):
 
             dlg = win._open_host_config_dialog(pc.id)
             self.assertIsInstance(dlg, HostConfigDialog)
+            self.assertIsNone(dlg.get_transient_for())
             self.assertIs(win._open_host_config_dialog(pc.id), dlg)
 
             # Invalid IP should fail cleanly without mutating node config

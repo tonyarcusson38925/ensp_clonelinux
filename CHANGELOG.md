@@ -2,6 +2,21 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.7] - 2026-12-23
+
+### Added
+- **Windows eNSP `.topo` 无损双向互转**：导出纯正 Windows eNSP 格式（移除 `srcIfName`、`tarIfName`、`startup_cfg` 等非标属性），采用与真实 Windows eNSP 一致的 `<?xml version="1.0" encoding="UNICODE" ?>` 声明与 `GB18030` 编码；完整保留 `topo_version`、`extra_dev_attrs`、`raw_slots`、`raw_settings`（含 IPv6/IGMP/DNS 等字段）、`<interfacePair>` 标签偏移 `extra_attrs` 与 `<txttip>` 样式 `extra_attrs`；支持 PC `-simpc_*` 与 Server `-ipaddr` 参数双向解析/写回、AR 扩展板卡 `<slot isMainBoard="0" id="3" type="9" />` 及 `GE4/0/x` 位置映射，并在导出时自动将外部 `startup_cfg` 拷贝至 `<topo_dir>/<node_id>/` 同级目录。
+
+### Changed
+- **打开 `.topo` 后直接保存回原 `.topo` 文件**：`EnspWindow._load_path()` 保留 `.topo` 路径（不再清空为 `None` 而弹另存为 `.ensp.json`）。
+- **独立主窗口层级**：移除 `ConsoleWindow` 与 `HostConfigDialog` 的 `transient_for` / `destroy_with_parent` 绑定（改用 `application=parent.get_application()`），主窗口可自由置于 CLI 和配置窗口之上。
+
+### Tests
+- 扩展 `test_topology_crud_and_roundtrip` 覆盖纯 Windows XML 零非标属性、`GB18030` 编码、`<slot isMainBoard="0" id="3" type="9" />`、`GE4/0/2` 往返、PC/Server 参数及外部 `startup_cfg` 同级复制；`test_gui.py` 新增 `get_transient_for() is None` 断言。
+- 在真实 Windows 版 eNSP（`windows10` 容器）中实测通过：Linux 导出含中文批注拓扑无乱码、`4GEW-T` 扩展卡与 `GE4/0/0` 链路正常、PC1 DHCP/PC2 静态/Server1 静态参数一致、Linux 从零新建拓扑可正常打开并识别扩展卡，以及 Windows 保存后回导 Linux 零链路差异（`15/15`）。
+
+---
+
 ## [0.2.6] - 2026-12-23
 
 ### Added

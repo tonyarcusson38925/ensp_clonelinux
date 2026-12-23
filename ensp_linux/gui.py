@@ -189,10 +189,11 @@ class ConsoleWindow(Gtk.Window):
     """Independent TTY terminal window for a single simulated device."""
 
     def __init__(self, parent: Gtk.Window, node_id: str, node_name: str, model_name: str, port: int) -> None:
-        super().__init__(title=f"{node_name} ({model_name}) - CLI")
+        super().__init__(
+            title=f"{node_name} ({model_name}) - CLI",
+            application=parent.get_application(),
+        )
         self.set_default_size(800, 500)
-        self.set_transient_for(parent)
-        self.set_destroy_with_parent(True)
         self.node_id = node_id
         self.console = ConsoleTab(node_id, node_name, port)
         self.set_child(self.console)
@@ -209,10 +210,9 @@ class HostConfigDialog(Gtk.Window):
         node = parent.topo.resolve_node(node_id)
         super().__init__(
             title=parent._tr("host_cfg_title").format(name=node.name, model=node.model),
-            transient_for=parent,
+            application=parent.get_application(),
         )
         self.set_default_size(520, 440)
-        self.set_destroy_with_parent(True)
         self.connect("close-request", self._on_close)
 
         key_ctrl = Gtk.EventControllerKey.new()
@@ -2195,7 +2195,7 @@ class EnspWindow(Gtk.ApplicationWindow):
             self._close_all_config_dialogs()
             self.manager.stop_all()
             self.topo = Topology.load(path)
-            self.topo_path = path if path.suffix.lower() != ".topo" else None
+            self.topo_path = path
             self.lab_dir = PROJECTS_DIR / self.topo.name
             self.manager = LabManager(self.topo, lab_dir=self.lab_dir, on_node_state=self._on_node_state_bg)
             self.selected_node_id = None

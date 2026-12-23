@@ -83,6 +83,48 @@ class TestModelsAndTopology(unittest.TestCase):
             self.assertEqual(len(imported.nodes), 2)
             self.assertEqual(len(imported.links), 1)
 
+            # AR2220 non-sequential expansion port (GE4/0/2), pure Windows slot tag,
+            # external startup_cfg copied into sibling <node_id>/ folder, and PC/Server settings round-trip
+            t2 = Topology(name="ar2220_exp_rt")
+            ext_cfg = Path(tmp) / "src_cfg" / "vrpcfg.zip"
+            ext_cfg.parent.mkdir(parents=True)
+            ext_cfg.write_bytes(b"dummy-cfg")
+            edge = t2.add_node("AR2220", name="Edge1")
+            edge.startup_cfg = str(ext_cfg)
+            pc_n = t2.add_node("PC", name="PC1")
+            pc_n.settings = {"ip_mode": "dhcp", "ip": "192.168.10.20", "prefix": 24, "gateway": "192.168.10.1", "dns": "223.5.5.5"}
+            pc_n.raw_settings = " -simpc_ip 0.0.0.0  -simpc_mask 0.0.0.0  -simpc_gateway 0.0.0.0  -simpc_ipv6 2001:db8::1  -simpc_prefix 64  -simpc_dhcp_state 0 "
+            srv_n = t2.add_node("Server", name="Srv1")
+            srv_n.settings = {"ip": "10.1.30.1", "prefix": 24, "gateway": "10.1.30.254", "dns": "8.8.8.8"}
+            srv_n.raw_settings = "-domain 0 -eth 00-E0-FC-00-00-01 -ipaddr 0.0.0.0 -ipmask 255.255.255.0 -gateway 0.0.0.0 -ipv6addr 2001:db8::2 -ipv4dns 0.0.0.0 -dnslist custom.local"
+            lnk = t2.add_link("Edge1", "GE4/0/2", "PC1", "Ethernet0/0/1")
+            lnk.extra_attrs = {"srcBoundRectIsMoved": "1", "srcOffset_X": "-12.0"}
+            xml_p2 = Path(tmp) / "out_topo" / "exp.topo"
+            t2.save(xml_p2)
+            xml_txt = xml_p2.read_bytes().decode("gb18030")
+            # Zero non-standard attributes in exported Windows .topo XML
+            self.assertNotIn("srcIfName", xml_txt)
+            self.assertNotIn("tarIfName", xml_txt)
+            self.assertNotIn("startup_cfg=", xml_txt)
+            self.assertIn('<slot isMainBoard="0" id="3" type="9" />', xml_txt)
+            self.assertIn("-simpc_dhcp_state 1", xml_txt)
+            self.assertIn("-simpc_ip 192.168.10.20", xml_txt)
+            self.assertIn("-simpc_ipv6 2001:db8::1", xml_txt)
+            self.assertIn("-ipaddr 10.1.30.1", xml_txt)
+            self.assertIn("-ipv6addr 2001:db8::2", xml_txt)
+            self.assertIn("-dnslist custom.local", xml_txt)
+            self.assertIn('srcOffset_X="-12.0"', xml_txt)
+            self.assertTrue((xml_p2.parent / edge.id / "vrpcfg.zip").exists())
+            imp2 = Topology.load(xml_p2)
+            self.assertEqual(imp2.links[0].a_if, "GE4/0/2")
+            self.assertEqual(imp2.links[0].extra_attrs["srcOffset_X"], "-12.0")
+            self.assertEqual(imp2.resolve_node("Edge1").startup_cfg, str(xml_p2.parent / edge.id / "vrpcfg.zip"))
+            self.assertEqual(imp2.resolve_node("PC1").settings["ip_mode"], "dhcp")
+            self.assertEqual(imp2.resolve_node("PC1").settings["ip"], "192.168.10.20")
+            self.assertEqual(imp2.resolve_node("PC1").settings["dns"], "223.5.5.5")
+            self.assertEqual(imp2.resolve_node("Srv1").settings["ip"], "10.1.30.1")
+            self.assertEqual(imp2.resolve_node("Srv1").settings["gateway"], "10.1.30.254")
+
     def test_import_official_example_topo(self) -> None:
         import xml.etree.ElementTree as ET
 
