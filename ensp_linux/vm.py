@@ -115,6 +115,8 @@ class LabManager:
                 ip_addr=str(node.settings.get("ip", "") or ""),
                 prefix=int(node.settings.get("prefix", 24) or 24),
                 gateway=str(node.settings.get("gateway", "") or ""),
+                ip_mode=str(node.settings.get("ip_mode", "static") or "static"),
+                dns=str(node.settings.get("dns", "") or ""),
                 on_state=cb,
             )
 
@@ -188,7 +190,7 @@ class LabManager:
         self._stopping_all = False
 
     def sync_host_settings(self) -> None:
-        """Pull latest runtime IP/MAC settings from active NativeHost runners into Topology nodes."""
+        """Pull latest runtime IP/DHCP/MAC settings from active NativeHost runners into Topology nodes."""
         with self._lock:
             runners = dict(self.runners)
         for node in self.topo.nodes:
@@ -198,9 +200,11 @@ class LabManager:
                 node.mac = cfg["mac"]
                 node.settings = {
                     **node.settings,
+                    "ip_mode": cfg["ip_mode"],
                     "ip": cfg["ip"],
                     "prefix": cfg["prefix"],
                     "gateway": cfg["gateway"],
+                    "dns": cfg["dns"],
                 }
 
     def node_state(self, node_id: str) -> str:
@@ -214,24 +218,35 @@ class LabManager:
             cfg = r.get_config()
             cfg["name"] = node.name
             return cfg
+        ip_mode = str(node.settings.get("ip_mode", "static") or "static").lower()
+        ip_mode = "dhcp" if ip_mode == "dhcp" else "static"
         ip = str(node.settings.get("ip", "") or "")
         prefix = int(node.settings.get("prefix", 24) or 24)
         gateway = str(node.settings.get("gateway", "") or "")
+        dns = str(node.settings.get("dns", "") or "")
         cfg_file = self.lab_dir / "nodes" / node.id / "host.json"
         if cfg_file.exists():
             try:
                 d = json.loads(cfg_file.read_text(encoding="utf-8"))
+                raw_mode = str(d.get("ip_mode", ip_mode) or ip_mode).lower()
+                ip_mode = "dhcp" if raw_mode == "dhcp" else "static"
                 ip = str(d.get("ip", ip) or "")
                 prefix = int(d.get("prefix", prefix) or 24)
                 gateway = str(d.get("gateway", gateway) or "")
+                dns = str(d.get("dns", dns) or "")
             except Exception:
                 pass
         return {
             "name": node.name,
+            "ip_mode": ip_mode,
             "ip": ip,
             "prefix": prefix,
             "mask": prefix_to_mask(prefix) if ip else "",
             "gateway": gateway,
+            "dns": dns,
+            "dhcp_server": "",
+            "dhcp_lease": 0,
+            "dhcp_status": "",
             "mac": node.mac,
         }
 
@@ -244,10 +259,16 @@ class LabManager:
         mask: str = "255.255.255.0",
         gateway: str = "",
         mac: str | None = None,
+        ip_mode: str = "static",
+        dns: str = "",
     ) -> dict:
         node = self.topo.resolve_node(node_ref)
         if node.model_def().backend not in ("native_pc", "native_server"):
             raise ValueError(f"Node {node.name} ({node.model}) is not a PC/Server host")
+
+        mode_norm = str(ip_mode or "static").strip().lower()
+        if mode_norm not in ("static", "dhcp"):
+            raise ValueError(f"Invalid IP mode: {ip_mode}")
 
         new_name = node.name
         if name is not None:
@@ -263,34 +284,96 @@ class LabManager:
         if mac is not None and mac.strip():
             new_mac = normalize_mac(mac)
 
+        wdir = self.lab_dir / "nodes" / node.id
+        wdir.mkdir(parents=True, exist_ok=True)
+
+        if mode_norm == "dhcp":
+            node.name = new_name
+            node.mac = new_mac
+            with self._lock:
+                r = self.runners.get(node.id)
+                if isinstance(r, NativeHost):
+                    r.node_name = new_name
+                    r.set_mac(new_mac)
+                    r.set_dhcp_mode()
+                    cfg = r.get_config()
+                    ip_val, prefix_val, gw_val, dns_val = cfg["ip"], cfg["prefix"], cfg["gateway"], cfg["dns"]
+                    srv_val, lease_val, st_val = cfg["dhcp_server"], cfg["dhcp_lease"], cfg["dhcp_status"]
+                else:
+                    ip_val = str(node.settings.get("ip", "") or "")
+                    prefix_val = int(node.settings.get("prefix", 24) or 24)
+                    gw_val = str(node.settings.get("gateway", "") or "")
+                    dns_val = str(node.settings.get("dns", "") or "")
+                    srv_val, lease_val, st_val = "", 0, ""
+                node.settings = {
+                    **node.settings,
+                    "ip_mode": "dhcp",
+                    "ip": ip_val,
+                    "prefix": prefix_val,
+                    "gateway": gw_val,
+                    "dns": dns_val,
+                }
+                (wdir / "host.json").write_text(
+                    json.dumps(
+                        {"ip_mode": "dhcp", "ip": ip_val, "prefix": prefix_val, "gateway": gw_val, "dns": dns_val},
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                if r is not None:
+                    self._write_runtime_state()
+            return {
+                "name": new_name,
+                "ip_mode": "dhcp",
+                "ip": ip_val,
+                "prefix": prefix_val,
+                "mask": prefix_to_mask(prefix_val) if ip_val else "",
+                "gateway": gw_val,
+                "dns": dns_val,
+                "dhcp_server": srv_val,
+                "dhcp_lease": lease_val,
+                "dhcp_status": st_val,
+                "mac": new_mac,
+            }
+
         ip_s = ip.strip()
         gw_s = gateway.strip()
+        dns_s = dns.strip()
         if not ip_s:
             if gw_s:
                 raise ValueError("Gateway requires an IP address")
             ip_val = ""
             prefix_val = 24
             gw_val = ""
+            dns_val = ""
         else:
             mask_s = mask.strip() or "255.255.255.0"
             iface = ipaddress.IPv4Interface(f"{ip_s}/{mask_s}")
             ip_val = str(iface.ip)
             prefix_val = iface.network.prefixlen
             gw_val = str(ipaddress.IPv4Address(gw_s)) if gw_s else ""
+            dns_val = (
+                ", ".join(str(ipaddress.IPv4Address(x.strip())) for x in dns_s.split(",") if x.strip())
+                if dns_s
+                else ""
+            )
 
         node.name = new_name
         node.mac = new_mac
         node.settings = {
             **node.settings,
+            "ip_mode": "static",
             "ip": ip_val,
             "prefix": prefix_val,
             "gateway": gw_val,
+            "dns": dns_val,
         }
 
-        wdir = self.lab_dir / "nodes" / node.id
-        wdir.mkdir(parents=True, exist_ok=True)
         (wdir / "host.json").write_text(
-            json.dumps({"ip": ip_val, "prefix": prefix_val, "gateway": gw_val}, indent=2),
+            json.dumps(
+                {"ip_mode": "static", "ip": ip_val, "prefix": prefix_val, "gateway": gw_val, "dns": dns_val},
+                indent=2,
+            ),
             encoding="utf-8",
         )
 
@@ -300,7 +383,7 @@ class LabManager:
                 r.node_name = new_name
                 r.set_mac(new_mac)
                 if ip_val:
-                    r.configure_ip(ip_val, str(prefix_val), gw_val)
+                    r.configure_ip(ip_val, str(prefix_val), gw_val, dns_val)
                 else:
                     r.clear_ip()
             if r is not None:
@@ -308,10 +391,15 @@ class LabManager:
 
         return {
             "name": new_name,
+            "ip_mode": "static",
             "ip": ip_val,
             "prefix": prefix_val,
             "mask": prefix_to_mask(prefix_val) if ip_val else "",
             "gateway": gw_val,
+            "dns": dns_val,
+            "dhcp_server": "",
+            "dhcp_lease": 0,
+            "dhcp_status": "",
             "mac": new_mac,
         }
 

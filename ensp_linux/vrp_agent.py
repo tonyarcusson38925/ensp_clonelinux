@@ -73,6 +73,8 @@ def _build_resource_cfg(
             f"cpu_port:{iface.cpu_port} encap_flag:{iface.encap_flag} engine_type:{iface.engine_type} "
             f"port_type:{iface.port_type} mod_id:{iface.mod_id} port_id:{iface.port_id} phy_id:{iface.phy_id}]"
         )
+    for slot_idx, card_type in model.slot_info:
+        lines.append(f"slotinfo[{slot_idx}] = {card_type}")
     lines.extend([
         "",
         "{CAP Resource}",

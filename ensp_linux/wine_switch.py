@@ -1,6 +1,7 @@
 import hashlib
 import os
 import pty
+import re
 import selectors
 import shutil
 import signal
@@ -24,6 +25,19 @@ from .net_fabric import (
     reserve_tcp_port,
 )
 from .startup_cfg import apply_startup_cfg_over_console, needs_apply
+
+_VRP_PROMPT_RE = re.compile(
+    rb"(?:^|[\r\n])\s*(?:<[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}>|\[(?![Vv]\d+[Rr]\d+)[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}\])[ \t]*$"
+)
+
+
+def _is_vrp_ready_prompt(tail: bytes, ready_prompts: tuple[bytes, ...] = ()) -> bool:
+    """Return True if a VRP CLI prompt (default or custom sysname) is present."""
+    clean = tail.replace(b"\x00", b"")
+    if any(p in clean for p in ready_prompts):
+        return True
+    return _VRP_PROMPT_RE.search(clean) is not None
+
 
 _WINPCAP_EXPORTS = (
     "PacketAllocatePacket",
@@ -729,6 +743,7 @@ class _BaseWineVrpRunner:
             if (
                 self._con_upstream is not None
                 and self.state == "booting"
+                and not self._cfg_applying
                 and now - boot_t0 > self._probe_after
                 and now - last_probe > 1.2
             ):
@@ -779,7 +794,11 @@ class _BaseWineVrpRunner:
                             sock.sendall(b"\r\n")
                         except OSError:
                             pass
-                    if self.state == "booting" and not self._cfg_applying and any(p in tail for p in self._ready_prompts):
+                    if (
+                        self.state == "booting"
+                        and not self._cfg_applying
+                        and _is_vrp_ready_prompt(tail, self._ready_prompts)
+                    ):
                         if self.startup_cfg_path and needs_apply(self.work_dir, self.startup_cfg_path):
                             self._cfg_applying = True
 

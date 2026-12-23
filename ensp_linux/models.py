@@ -28,6 +28,7 @@ class DeviceModel:
     default_prefix: str
     description: str
     interfaces: tuple[InterfaceDef, ...] = field(default_factory=tuple)
+    slot_info: tuple[tuple[int, int], ...] = field(default_factory=tuple)
 
 
 def _ar_interfaces(ge_count: int = 1, eth_count: int = 8) -> tuple[InterfaceDef, ...]:
@@ -73,6 +74,111 @@ def _ar_interfaces(ge_count: int = 1, eth_count: int = 8) -> tuple[InterfaceDef,
     return tuple(ifaces)
 
 
+def _ar1220_interfaces() -> tuple[InterfaceDef, ...]:
+    """Build real AR1220 interface list (device_type=8): 2x routed GE + 8x L2 Eth.
+
+    AR_Base (device_type=8) maps interface[0..1] to GigabitEthernet0/0/0..1 and
+    interface[2..9] to Ethernet0/0/0..7 with uniform mod_id=0, port_id=0..9.
+    """
+    ifaces: list[InterfaceDef] = [
+        InterfaceDef(
+            name=f"GE0/0/{j}",
+            short=f"GE0/0/{j}",
+            slot_index=j,
+            port_name="Ethernet",
+            cpu_port=j,
+            encap_flag=0,
+            engine_type=3,
+            port_type=0,
+            mod_id=0,
+            port_id=j,
+            phy_id=1,
+        )
+        for j in range(2)
+    ]
+    ifaces.extend(
+        InterfaceDef(
+            name=f"Ethernet0/0/{i}",
+            short=f"E0/0/{i}",
+            slot_index=2 + i,
+            port_name="Ethernet",
+            cpu_port=2 + i,
+            encap_flag=0,
+            engine_type=3,
+            port_type=0,
+            mod_id=0,
+            port_id=2 + i,
+            phy_id=1,
+        )
+        for i in range(8)
+    )
+    return tuple(ifaces)
+
+
+def _ar_ge_interfaces(ge_count: int = 3, *, with_4ge_slot4: bool = False) -> tuple[InterfaceDef, ...]:
+    """Build routed L3 GigabitEthernet interfaces for AR2220/AR2240/AR3260.
+
+    Base ports GE0/0/0..2 (device_type 3/4/5) are full L3 routed interfaces
+    supporting NAT outbound/server/static. When ``with_4ge_slot4`` is enabled,
+    a 4GEW-T card (slotinfo[3] = 9, mod_id=3) exposes GE4/0/0..3 as well.
+    """
+    ifaces: list[InterfaceDef] = [
+        InterfaceDef(
+            name=f"GE0/0/{i}",
+            short=f"GE0/0/{i}",
+            slot_index=i,
+            port_name="GigabitEthernet",
+            cpu_port=i,
+            encap_flag=5,
+            engine_type=1,
+            port_type=1,
+            mod_id=1,
+            port_id=i,
+            phy_id=1,
+        )
+        for i in range(ge_count)
+    ]
+    if with_4ge_slot4:
+        base = len(ifaces)
+        ifaces.extend(
+            InterfaceDef(
+                name=f"GE4/0/{j}",
+                short=f"GE4/0/{j}",
+                slot_index=base + j,
+                port_name="GigabitEthernet",
+                cpu_port=base + j,
+                encap_flag=0,
+                engine_type=0,
+                port_type=1,
+                mod_id=3,
+                port_id=j,
+                phy_id=1,
+            )
+            for j in range(4)
+        )
+    return tuple(ifaces)
+
+
+def _ac6605_interfaces() -> tuple[InterfaceDef, ...]:
+    """Build AC6605 interface list matching resource_ac_6605.cfg (device_type=22)."""
+    return tuple(
+        InterfaceDef(
+            name=f"GE0/0/{i + 1}",
+            short=f"GE0/0/{i + 1}",
+            slot_index=i,
+            port_name="GigabitEthernet",
+            cpu_port=0,
+            encap_flag=0,
+            engine_type=6,
+            port_type=1,
+            mod_id=2,
+            port_id=2 + i,
+            phy_id=1,
+        )
+        for i in range(24)
+    )
+
+
 def _ge_interfaces(count: int, start_num: int = 1, slot_prefix: str = "GE0/0/") -> tuple[InterfaceDef, ...]:
     return tuple(
         InterfaceDef(
@@ -113,17 +219,29 @@ def _ap_interfaces() -> tuple[InterfaceDef, ...]:
 
 
 DEVICE_MODELS: dict[str, DeviceModel] = {
+    "AR201": DeviceModel(
+        model="AR201",
+        category="router",
+        backend="qemu_vrp",
+        ram_mb=256,
+        base_image="AR_Base.qcow2",
+        device_type_id=33,
+        icon_file="AR201_all.png",
+        default_prefix="R",
+        description="Huawei AR201 VRP Router (8x L2 Eth + 1x L3 Eth, QEMU/KVM)",
+        interfaces=_ar_interfaces(1, 8),
+    ),
     "AR1220": DeviceModel(
         model="AR1220",
         category="router",
         backend="qemu_vrp",
         ram_mb=256,
         base_image="AR_Base.qcow2",
-        device_type_id=33,
+        device_type_id=8,
         icon_file="AR1220_all.png",
         default_prefix="R",
-        description="Huawei AR1220 VRP Router (QEMU/KVM)",
-        interfaces=_ar_interfaces(1, 8),
+        description="Huawei AR1220 VRP Router (2x routed GE + 8x L2 Eth, NAT supported)",
+        interfaces=_ar1220_interfaces(),
     ),
     "AR2220": DeviceModel(
         model="AR2220",
@@ -131,11 +249,12 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         backend="qemu_vrp",
         ram_mb=256,
         base_image="AR_Base.qcow2",
-        device_type_id=33,
+        device_type_id=3,
         icon_file="AR2220_all.png",
         default_prefix="R",
-        description="Huawei AR2220 VRP Router (QEMU/KVM)",
-        interfaces=_ar_interfaces(1, 8),
+        description="Huawei AR2220 VRP Router (3x GE + 4GEW-T slot4, NAT supported)",
+        interfaces=_ar_ge_interfaces(3, with_4ge_slot4=True),
+        slot_info=((3, 9),),
     ),
     "AR2240": DeviceModel(
         model="AR2240",
@@ -143,11 +262,12 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         backend="qemu_vrp",
         ram_mb=256,
         base_image="AR_Base.qcow2",
-        device_type_id=33,
+        device_type_id=4,
         icon_file="AR2240_all.png",
         default_prefix="R",
-        description="Huawei AR2240 VRP Router (QEMU/KVM)",
-        interfaces=_ar_interfaces(1, 8),
+        description="Huawei AR2240 VRP Router (3x GE + 4GEW-T slot4, NAT supported)",
+        interfaces=_ar_ge_interfaces(3, with_4ge_slot4=True),
+        slot_info=((3, 9),),
     ),
     "AR3260": DeviceModel(
         model="AR3260",
@@ -155,11 +275,12 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         backend="qemu_vrp",
         ram_mb=256,
         base_image="AR_Base.qcow2",
-        device_type_id=33,
+        device_type_id=5,
         icon_file="AR3260_all.png",
         default_prefix="R",
-        description="Huawei AR3260 VRP Router (QEMU/KVM)",
-        interfaces=_ar_interfaces(1, 8),
+        description="Huawei AR3260 VRP Router (3x GE + 4GEW-T slot4, NAT supported)",
+        interfaces=_ar_ge_interfaces(3, with_4ge_slot4=True),
+        slot_info=((3, 9),),
     ),
     "S3700": DeviceModel(
         model="S3700",
@@ -203,11 +324,11 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         backend="qemu_vrp",
         ram_mb=650,
         base_image="WLAN_AC_Base.qcow2",
-        device_type_id=33,
+        device_type_id=22,
         icon_file="AC 6605-26.png",
         default_prefix="AC",
         description="Huawei AC6605 Wireless Controller (QEMU/KVM)",
-        interfaces=_ge_interfaces(24, start_num=1),
+        interfaces=_ac6605_interfaces(),
     ),
     "AP2030DN": DeviceModel(
         model="AP2030DN",
@@ -227,7 +348,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         backend="qemu_vrp",
         ram_mb=530,
         base_image="WLAN_AP_Base.qcow2",
-        device_type_id=111,
+        device_type_id=258,
         icon_file="AP6050.png",
         default_prefix="AP",
         description="Huawei AP6050DN Access Point (QEMU/KVM)",
@@ -239,7 +360,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         backend="qemu_vrp",
         ram_mb=530,
         base_image="WLAN_AD_Base.qcow2",
-        device_type_id=111,
+        device_type_id=245,
         icon_file="AD9430.png",
         default_prefix="AD",
         description="Huawei AD9430DN Agile Distributed AP (QEMU/KVM)",
@@ -266,7 +387,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         device_type_id=201,
         icon_file="pc.svg",
         default_prefix="PC",
-        description="Virtual PC Host (IPv4/ARP/ICMP/tracert, GUI config)",
+        description="Virtual PC Host (IPv4/ARP/ICMP/DHCP/tracert, GUI config)",
         interfaces=(InterfaceDef(name="Ethernet0/0/1", short="E0/0/1", slot_index=0),),
     ),
     "Server": DeviceModel(
@@ -278,7 +399,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         device_type_id=202,
         icon_file="server.svg",
         default_prefix="Server",
-        description="Virtual Server (IPv4/ARP/ICMP/tracert, GUI config)",
+        description="Virtual Server (IPv4/ARP/ICMP/DHCP/tracert, GUI config)",
         interfaces=(InterfaceDef(name="Ethernet0/0/1", short="E0/0/1", slot_index=0),),
     ),
     "Hub": DeviceModel(
@@ -315,7 +436,6 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
 
 MODEL_ALIASES: dict[str, str] = {
     "AR": "AR1220",
-    "AR201": "AR1220",
     "S5700-28C-HI": "S5700",
     "S3700-26C-HI": "S3700",
     "S3700-52P-SI": "S3700",
@@ -373,8 +493,12 @@ def resolve_interface(model: DeviceModel, iface_name: str) -> InterfaceDef:
     for iface in model.interfaces:
         if iface.name.lower() == needle or iface.short.lower() == needle:
             return iface
-    # On AR routers, map GE0/0/0 (used in .topo files) to Ethernet0/0/8 (the L3 port)
-    if model.category == "router" and needle in ("ge0/0/0", "ge0/0/1"):
+    # On AR201/AR1220 compatibility layout, map GE0/0/0..1 to Ethernet0/0/8 (the single L3 port)
+    if (
+        model.category == "router"
+        and needle in ("ge0/0/0", "ge0/0/1")
+        and any(i.name == "Ethernet0/0/8" for i in model.interfaces)
+    ):
         for iface in model.interfaces:
             if iface.name == "Ethernet0/0/8":
                 return iface

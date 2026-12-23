@@ -62,7 +62,7 @@ class TestQemuVrpIntegration(unittest.TestCase):
                 r2.start()
                 # Simulate GUI ConsoleTab connecting while QEMU is still booting
                 early_con = socket.create_connection(("127.0.0.1", r1.console_port), timeout=5.0)
-                fabric.connect(r1.node_id, "Ethernet0/0/8", r2.node_id, "Ethernet0/0/8")
+                fabric.connect(r1.node_id, "GE0/0/0", r2.node_id, "GE0/0/0")
                 deadline = time.monotonic() + 70.0
                 while (r1.state == "booting" or r2.state == "booting") and time.monotonic() < deadline:
                     time.sleep(0.5)
@@ -78,8 +78,8 @@ class TestQemuVrpIntegration(unittest.TestCase):
                             if ">" in _vrp_cmd(s, "\r\n", 0.4):
                                 break
 
-                    _vrp_cmd(s1, "system-view\ninterface Ethernet0/0/8\nip address 10.12.0.1 24\nundo shutdown\nreturn", 1.5)
-                    _vrp_cmd(s2, "system-view\ninterface Ethernet0/0/8\nip address 10.12.0.2 24\nundo shutdown\nreturn", 1.5)
+                    _vrp_cmd(s1, "system-view\ninterface GigabitEthernet0/0/0\nip address 10.12.0.1 24\nundo shutdown\nreturn", 1.5)
+                    _vrp_cmd(s2, "system-view\ninterface GigabitEthernet0/0/0\nip address 10.12.0.2 24\nundo shutdown\nreturn", 1.5)
                     time.sleep(2.0)
                     ping_out = _vrp_cmd(s1, "ping -c 3 10.12.0.2", 4.5)
                     self.assertIn("3 packet(s) received", ping_out, f"Ping failed:\n{ping_out}")

@@ -275,11 +275,45 @@ class HostConfigDialog(Gtk.Window):
             return entry
 
         self.entry_name = _row(0, "host_name", cfg["name"], "PC1")
-        self.entry_ip = _row(1, "ip_address", cfg["ip"], "192.168.1.10")
-        self.entry_mask = _row(2, "subnet_mask", cfg["mask"] or "255.255.255.0", "255.255.255.0")
-        self.entry_gw = _row(3, "default_gateway", cfg["gateway"], "192.168.1.1")
-        self.entry_mac = _row(4, "mac_address", cfg["mac"], "00:e0:fc:aa:00:01")
+
+        # IPv4 mode selector (Static / DHCP)
+        self._lbl_ip_mode = Gtk.Label(label=parent._tr("ip_mode"), xalign=1.0)
+        self._lbl_ip_mode.set_size_request(110, -1)
+        self._form_labels.append(("ip_mode", self._lbl_ip_mode))
+        mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.radio_static = Gtk.CheckButton(label=parent._tr("mode_static"))
+        self.radio_dhcp = Gtk.CheckButton(label=parent._tr("mode_dhcp"))
+        self.radio_dhcp.set_group(self.radio_static)
+        is_dhcp = cfg.get("ip_mode", "static") == "dhcp"
+        self.radio_dhcp.set_active(is_dhcp)
+        self.radio_static.set_active(not is_dhcp)
+        self.radio_static.connect("toggled", lambda _b: self._sync_mode_sensitivity())
+        self.radio_dhcp.connect("toggled", lambda _b: self._sync_mode_sensitivity())
+        self.btn_dhcp_renew = Gtk.Button(label=parent._tr("dhcp_renew"))
+        self.btn_dhcp_renew.connect("clicked", lambda _b: self._run_dhcp_action("renew"))
+        self.btn_dhcp_release = Gtk.Button(label=parent._tr("dhcp_release"))
+        self.btn_dhcp_release.connect("clicked", lambda _b: self._run_dhcp_action("release"))
+        mode_box.append(self.radio_static)
+        mode_box.append(self.radio_dhcp)
+        mode_box.append(Gtk.Box(hexpand=True))
+        mode_box.append(self.btn_dhcp_renew)
+        mode_box.append(self.btn_dhcp_release)
+        grid.attach(self._lbl_ip_mode, 0, 1, 1, 1)
+        grid.attach(mode_box, 1, 1, 1, 1)
+
+        self.entry_ip = _row(2, "ip_address", cfg["ip"], "192.168.1.10")
+        self.entry_mask = _row(3, "subnet_mask", cfg["mask"] or "255.255.255.0", "255.255.255.0")
+        self.entry_gw = _row(4, "default_gateway", cfg["gateway"], "192.168.1.1")
+        self.entry_dns = _row(5, "dns_server", cfg.get("dns", ""), "8.8.8.8")
+        self.entry_mac = _row(6, "mac_address", cfg["mac"], "00:e0:fc:aa:00:01")
         basic_box.append(grid)
+
+        self.lbl_dhcp_info = Gtk.Label(xalign=0.0)
+        self.lbl_dhcp_info.add_css_class("cfg-muted")
+        self.lbl_dhcp_info.set_wrap(True)
+        basic_box.append(self.lbl_dhcp_info)
+        self._dhcp_busy = False
+        self._refresh_dhcp_info(cfg)
 
         self.feedback_label = Gtk.Label(xalign=0.0)
         self.feedback_label.set_wrap(True)
@@ -306,6 +340,7 @@ class HostConfigDialog(Gtk.Window):
         actions.append(self.btn_cancel)
         actions.append(self.btn_apply)
         basic_box.append(actions)
+        self._sync_mode_sensitivity()
 
         self._lbl_tab_basic = Gtk.Label(label=parent._tr("tab_basic_cfg"))
         notebook.append_page(basic_box, self._lbl_tab_basic)
@@ -347,11 +382,17 @@ class HostConfigDialog(Gtk.Window):
         quick_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         b_ipcfg = Gtk.Button(label="ipconfig")
         b_ipcfg.connect("clicked", lambda _b: self._run_quick_cmd("ipconfig"))
+        b_renew = Gtk.Button(label="ipconfig /renew")
+        b_renew.connect("clicked", lambda _b: self._run_dhcp_action("renew", to_console=True))
+        b_rel = Gtk.Button(label="ipconfig /release")
+        b_rel.connect("clicked", lambda _b: self._run_dhcp_action("release", to_console=True))
         b_arp = Gtk.Button(label="arp")
         b_arp.connect("clicked", lambda _b: self._run_quick_cmd("arp"))
         self.btn_tty = Gtk.Button(label=parent._tr("open_console"))
         self.btn_tty.connect("clicked", lambda _b: self.win._open_console_for(self.node_id))
         quick_row.append(b_ipcfg)
+        quick_row.append(b_renew)
+        quick_row.append(b_rel)
         quick_row.append(b_arp)
         quick_row.append(Gtk.Box(hexpand=True))
         quick_row.append(self.btn_tty)
@@ -386,6 +427,10 @@ class HostConfigDialog(Gtk.Window):
         self._lbl_tab_tools.set_text(self.win._tr("tab_cli_tools"))
         self._lbl_ping_target.set_text(self.win._tr("ping_target"))
         self._lbl_ping_count.set_text(self.win._tr("ping_count"))
+        self.radio_static.set_label(self.win._tr("mode_static"))
+        self.radio_dhcp.set_label(self.win._tr("mode_dhcp"))
+        self.btn_dhcp_renew.set_label(self.win._tr("dhcp_renew"))
+        self.btn_dhcp_release.set_label(self.win._tr("dhcp_release"))
         self.btn_cli.set_label(self.win._tr("open_console"))
         self.btn_tty.set_label(self.win._tr("open_console"))
         self.btn_clear.set_label(self.win._tr("clear_ip"))
@@ -463,12 +508,107 @@ class HostConfigDialog(Gtk.Window):
         self.feedback_label.remove_css_class("cfg-ok")
         self.feedback_label.add_css_class("cfg-error" if is_error else "cfg-ok")
 
+    def _sync_mode_sensitivity(self) -> None:
+        is_dhcp = self.radio_dhcp.get_active()
+        for entry in (self.entry_ip, self.entry_mask, self.entry_gw, self.entry_dns):
+            entry.set_sensitive(not is_dhcp)
+        self.btn_dhcp_renew.set_visible(is_dhcp)
+        self.btn_dhcp_release.set_visible(is_dhcp)
+        self.btn_clear.set_sensitive(not is_dhcp)
+
+    def _refresh_dhcp_info(self, cfg: dict | None = None) -> None:
+        if cfg is None:
+            cfg = self.win.manager.get_host_config(self.node_id)
+        if cfg.get("ip_mode") == "dhcp" and (cfg.get("dhcp_server") or cfg.get("dhcp_status")):
+            parts = []
+            if cfg.get("dhcp_status"):
+                parts.append(f"DHCP: {cfg['dhcp_status']}")
+            if cfg.get("dhcp_server"):
+                parts.append(f"Server: {cfg['dhcp_server']}")
+            if cfg.get("dhcp_lease"):
+                parts.append(f"Lease: {cfg['dhcp_lease']}s")
+            self.lbl_dhcp_info.set_text(" · ".join(parts))
+        else:
+            self.lbl_dhcp_info.set_text("")
+
     def _clear_ip_fields(self) -> None:
+        self.radio_static.set_active(True)
         self.entry_ip.set_text("")
         self.entry_gw.set_text("")
+        self.entry_dns.set_text("")
         self.feedback_label.set_text("")
 
+    def _run_dhcp_action(self, action: str, *, to_console: bool = False) -> None:
+        if self._dhcp_busy:
+            return
+        runner = self.win.manager.runners.get(self.node_id)
+        if not isinstance(runner, NativeHost) or not runner.is_alive():
+            msg = self.win._tr("host_not_running")
+            if to_console:
+                self._set_output(msg)
+            else:
+                self._set_feedback(msg, is_error=True)
+            return
+        if action == "release":
+            msg = runner.dhcp_release()
+            cfg = self.win.manager.get_host_config(self.node_id)
+            self.radio_dhcp.set_active(True)
+            self.entry_ip.set_text("")
+            self.entry_mask.set_text("255.255.255.0")
+            self.entry_gw.set_text("")
+            self.entry_dns.set_text("")
+            self._refresh_dhcp_info(cfg)
+            if to_console:
+                self._set_output(msg)
+            else:
+                self._set_feedback(msg, is_error=False)
+            self.win.manager.sync_host_settings()
+            self.win._mark_dirty()
+            self.win._refresh_all()
+            return
+
+        self._dhcp_busy = True
+        self.btn_dhcp_renew.set_sensitive(False)
+        self.btn_dhcp_release.set_sensitive(False)
+        acq_msg = self.win._tr("dhcp_acquiring")
+        if to_console:
+            self._set_output(acq_msg)
+        else:
+            self._set_feedback(acq_msg, is_error=False)
+
+        def _worker() -> None:
+            ok, msg = runner.dhcp_renew()
+
+            def _finish() -> bool:
+                self._dhcp_busy = False
+                if self._closed:
+                    return False
+                self.btn_dhcp_renew.set_sensitive(True)
+                self.btn_dhcp_release.set_sensitive(True)
+                cfg = self.win.manager.get_host_config(self.node_id)
+                self.radio_dhcp.set_active(True)
+                self.entry_ip.set_text(cfg["ip"])
+                self.entry_mask.set_text(cfg["mask"] or "255.255.255.0")
+                self.entry_gw.set_text(cfg["gateway"])
+                self.entry_dns.set_text(cfg.get("dns", ""))
+                if cfg["gateway"] and not self.entry_ping_ip.get_text().strip():
+                    self.entry_ping_ip.set_text(cfg["gateway"])
+                self._refresh_dhcp_info(cfg)
+                if to_console:
+                    self._set_output(msg)
+                else:
+                    self._set_feedback(msg, is_error=not ok)
+                self.win.manager.sync_host_settings()
+                self.win._mark_dirty()
+                self.win._refresh_all()
+                return False
+
+            GLib.idle_add(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def apply_changes(self) -> bool:
+        mode = "dhcp" if self.radio_dhcp.get_active() else "static"
         try:
             cfg = self.win.manager.apply_host_config(
                 self.node_id,
@@ -477,6 +617,8 @@ class HostConfigDialog(Gtk.Window):
                 mask=self.entry_mask.get_text(),
                 gateway=self.entry_gw.get_text(),
                 mac=self.entry_mac.get_text(),
+                ip_mode=mode,
+                dns=self.entry_dns.get_text(),
             )
         except Exception as exc:
             self._set_feedback(str(exc), is_error=True)
@@ -486,7 +628,9 @@ class HostConfigDialog(Gtk.Window):
         self.entry_ip.set_text(cfg["ip"])
         self.entry_mask.set_text(cfg["mask"] or "255.255.255.0")
         self.entry_gw.set_text(cfg["gateway"])
+        self.entry_dns.set_text(cfg.get("dns", ""))
         self.entry_mac.set_text(cfg["mac"])
+        self._refresh_dhcp_info(cfg)
 
         # Keep open standalone CLI window title synced when renamed
         cwin = self.win._console_windows.get(self.node_id)
@@ -495,7 +639,14 @@ class HostConfigDialog(Gtk.Window):
             cwin.set_title(f"{node.name} ({node.model}) - CLI")
             cwin.console.node_name = node.name
 
-        self._set_feedback(self.win._tr("saved_applied"), is_error=False)
+        if mode == "dhcp":
+            runner = self.win.manager.runners.get(self.node_id)
+            if isinstance(runner, NativeHost) and runner.is_alive():
+                self._run_dhcp_action("renew")
+            else:
+                self._set_feedback(self.win._tr("dhcp_saved_stopped"), is_error=False)
+        else:
+            self._set_feedback(self.win._tr("saved_applied"), is_error=False)
         self.win._mark_dirty()
         self.win._refresh_all()
         return True
@@ -1769,12 +1920,13 @@ class EnspWindow(Gtk.ApplicationWindow):
             if m.backend in ("native_pc", "native_server"):
                 runner = self.manager.runners.get(node.id)
                 if isinstance(runner, NativeHost):
-                    hip, hpre = runner.ip_addr, runner.prefix
+                    hip, hpre, hmode = runner.ip_addr, runner.prefix, runner.ip_mode
                 else:
                     hip = str(node.settings.get("ip", "") or "")
                     hpre = int(node.settings.get("prefix", 24) or 24)
-                if hip:
-                    ip_txt = f"{hip}/{hpre}"
+                    hmode = str(node.settings.get("ip_mode", "static") or "static")
+                ip_txt = f"{hip}/{hpre}" if hip else ("DHCP" if hmode == "dhcp" else "")
+                if ip_txt:
                     ip_layout = self._make_pango_layout(cr, ip_txt, 9.5)
                     _, i_logical = ip_layout.get_pixel_extents()
                     cr.set_source_rgba(0.64, 0.80, 0.96, 0.9)

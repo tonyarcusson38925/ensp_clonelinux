@@ -283,6 +283,8 @@ class Topology:
                         settings = parsed
                 except json.JSONDecodeError:
                     settings = {}
+            elif "-simpc_dhcp_state 1" in raw_settings:
+                settings = {"ip_mode": "dhcp"}
 
             # Build cumulative logical slot names from <slot><interface .../> tags
             idx_names: list[str] = []
@@ -345,10 +347,11 @@ class Topology:
                         pass
                 return next((i.name for i in ifaces if i.name not in used), None)
 
-            # Router (.topo GE/Ethernet/Serial slots -> AR Ethernet0/0/8 L3 + 0..7 ports).
+            # Router (.topo GE/Ethernet/Serial slots -> routed GE on AR22xx/AR32xx, or E0/0/8 on AR201/AR1220).
             slot_names = dev_if_index_map.get(dev_id, [])
             raw_name = slot_names[slot_idx] if 0 <= slot_idx < len(slot_names) else f"GE0/0/{slot_idx}"
-            if raw_name.lower() == "ge0/0/0" and "Ethernet0/0/8" not in used:
+            has_eth8 = any(i.name == "Ethernet0/0/8" for i in ifaces)
+            if has_eth8 and raw_name.lower() == "ge0/0/0" and "Ethernet0/0/8" not in used:
                 return "Ethernet0/0/8"
             try:
                 exact = resolve_interface(model_def, raw_name).name
@@ -356,7 +359,7 @@ class Topology:
                     return exact
             except ValueError:
                 pass
-            if "Ethernet0/0/8" not in used and any(i.name == "Ethernet0/0/8" for i in ifaces):
+            if has_eth8 and "Ethernet0/0/8" not in used:
                 return "Ethernet0/0/8"
             return next((i.name for i in ifaces if i.name not in used), None)
 

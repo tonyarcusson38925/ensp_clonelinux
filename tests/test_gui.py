@@ -35,9 +35,9 @@ class TestGui(unittest.TestCase):
             self.assertEqual(len(win.topo.nodes), 2)
             n1, n2 = win.topo.nodes[0], win.topo.nodes[1]
 
-            win._begin_wire_from(n1.id, "Ethernet0/0/8")
+            win._begin_wire_from(n1.id, "GE0/0/0")
             self.assertTrue(win.cable_active)
-            win._finish_wire(n1.id, "Ethernet0/0/8", n2.id, "GE0/0/1")
+            win._finish_wire(n1.id, "GE0/0/0", n2.id, "GE0/0/1")
             self.assertIsNone(win._wire_src)
             self.assertEqual(len(win.topo.links), 1)
 
@@ -139,6 +139,16 @@ class TestGui(unittest.TestCase):
             self.assertTrue(dlg.apply_changes())
             self.assertEqual(host.ip_addr, "")
             self.assertEqual(pc.settings["ip"], "")
+
+            # DHCP mode toggle updates sensitivity and persists mode
+            dlg.radio_dhcp.set_active(True)
+            self.assertFalse(dlg.entry_ip.get_sensitive())
+            self.assertTrue(dlg.btn_dhcp_renew.get_visible())
+            self.assertTrue(dlg.apply_changes())
+            self.assertEqual(host.ip_mode, "dhcp")
+            self.assertEqual(pc.settings["ip_mode"], "dhcp")
+            dlg.radio_static.set_active(True)
+            self.assertTrue(dlg.entry_ip.get_sensitive())
 
             # Dirty flag & live language refresh on open HostConfigDialog
             self.assertTrue(win._dirty)

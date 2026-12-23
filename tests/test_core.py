@@ -15,9 +15,46 @@ class TestModelsAndTopology(unittest.TestCase):
     def test_model_and_interface_resolution(self) -> None:
         ar = resolve_model("AR1220")
         self.assertEqual(ar.backend, "qemu_vrp")
-        self.assertEqual(resolve_interface(ar, "g0/0/0").name, "Ethernet0/0/8")
-        self.assertEqual(resolve_interface(ar, "e0/0/8").name, "Ethernet0/0/8")
+        self.assertEqual(ar.device_type_id, 8)
+        self.assertEqual(resolve_interface(ar, "g0/0/0").name, "GE0/0/0")
+        self.assertEqual(resolve_interface(ar, "g0/0/1").name, "GE0/0/1")
         self.assertEqual(resolve_interface(ar, "e0/0/0").name, "Ethernet0/0/0")
+        self.assertEqual(resolve_interface(ar, "e0/0/7").name, "Ethernet0/0/7")
+
+        ar201 = resolve_model("AR201")
+        self.assertEqual(ar201.model, "AR201")
+        self.assertEqual(ar201.device_type_id, 33)
+        self.assertEqual(resolve_interface(ar201, "g0/0/0").name, "Ethernet0/0/8")
+        self.assertEqual(resolve_interface(ar201, "e0/0/8").name, "Ethernet0/0/8")
+
+        for name, expected_dt in (("AR2220", 3), ("AR2240", 4), ("AR3260", 5)):
+            m = resolve_model(name)
+            self.assertEqual(m.device_type_id, expected_dt)
+            self.assertEqual(
+                [i.name for i in m.interfaces],
+                ["GE0/0/0", "GE0/0/1", "GE0/0/2", "GE4/0/0", "GE4/0/1", "GE4/0/2", "GE4/0/3"],
+            )
+            self.assertEqual(m.slot_info, ((3, 9),))
+            self.assertEqual(resolve_interface(m, "GigabitEthernet0/0/1").name, "GE0/0/1")
+            self.assertEqual(resolve_interface(m, "g4/0/0").name, "GE4/0/0")
+            self.assertEqual(m.interfaces[0].port_name, "GigabitEthernet")
+            self.assertEqual(m.interfaces[0].encap_flag, 5)
+            self.assertEqual(m.interfaces[0].engine_type, 1)
+
+        from ensp_linux.net_fabric import PortEndpoint
+        from ensp_linux.vrp_agent import _build_resource_cfg
+
+        ar2220 = resolve_model("AR2220")
+        eps = [(iface, PortEndpoint(ar2220.model, iface.name, None, None, 30000 + i, 31000 + i)) for i, iface in enumerate(ar2220.interfaces)]
+        rcfg = _build_resource_cfg(ar2220, eps)
+        self.assertIn("device_type = 3", rcfg)
+        self.assertIn("slotinfo[3] = 9", rcfg)
+
+        self.assertEqual(resolve_model("AC6005").device_type_id, 33)
+        self.assertEqual(resolve_model("AC6605").device_type_id, 22)
+        self.assertEqual(resolve_model("AP2030DN").device_type_id, 111)
+        self.assertEqual(resolve_model("AP6050DN").device_type_id, 258)
+        self.assertEqual(resolve_model("AD9430DN").device_type_id, 245)
 
         sw = resolve_model("S5700-28C-HI")
         self.assertEqual(sw.model, "S5700")
@@ -267,6 +304,147 @@ class TestNativeHostsAndFabric(unittest.TestCase):
             finally:
                 mgr.stop_all()
 
+    def test_dhcp_client_dora_release_and_topo_import(self) -> None:
+        import socket
+        import struct
+        from ensp_linux.hosts import (
+            DHCP_ACK,
+            DHCP_DISCOVER,
+            DHCP_MAGIC_COOKIE,
+            DHCP_OFFER,
+            DHCP_RELEASE,
+            DHCP_REQUEST,
+            _checksum,
+        )
+
+        seen_types: list[int] = []
+
+        def _parse_req(frame: bytes) -> tuple[int, int, bytes, str] | None:
+            if len(frame) < 14 + 20 + 8 + 240:
+                return None
+            ethertype = struct.unpack("!H", frame[12:14])[0]
+            if ethertype != 0x0800:
+                return None
+            ip = frame[14:]
+            if ip[9] != 17:
+                return None
+            sport, dport = struct.unpack("!HH", ip[20:24])
+            if sport != 68 or dport != 67:
+                return None
+            bootp = ip[28:]
+            if bootp[236:240] != DHCP_MAGIC_COOKIE:
+                return None
+            xid = struct.unpack("!I", bootp[4:8])[0]
+            chaddr = bootp[28:34]
+            ciaddr = socket.inet_ntoa(bootp[12:16])
+            mtype = 0
+            i = 240
+            while i < len(bootp):
+                c = bootp[i]
+                if c == 0:
+                    i += 1
+                    continue
+                if c == 255:
+                    break
+                ln = bootp[i + 1]
+                if c == 53 and ln >= 1:
+                    mtype = bootp[i + 2]
+                i += 2 + ln
+            return mtype, xid, chaddr, ciaddr
+
+        def _build_reply(msg_type: int, xid: int, chaddr: bytes, dst_mac: bytes) -> bytes:
+            hdr = struct.pack(
+                "!BBBBIHH4s4s4s4s16s64s128s",
+                2, 1, 6, 0, xid, 0, 0x8000,
+                b"\x00" * 4,
+                socket.inet_aton("192.168.77.50"),
+                socket.inet_aton("192.168.77.1"),
+                b"\x00" * 4,
+                chaddr.ljust(16, b"\x00"),
+                b"\x00" * 64,
+                b"\x00" * 128,
+            )
+            opts = (
+                DHCP_MAGIC_COOKIE
+                + bytes([53, 1, msg_type])
+                + bytes([54, 4]) + socket.inet_aton("192.168.77.1")
+                + bytes([1, 4]) + socket.inet_aton("255.255.255.0")
+                + bytes([3, 4]) + socket.inet_aton("192.168.77.1")
+                + bytes([6, 8]) + socket.inet_aton("223.5.5.5") + socket.inet_aton("8.8.8.8")
+                + bytes([51, 4]) + struct.pack("!I", 3600)
+                + b"\xff"
+            )
+            dhcp = hdr + opts
+            udp = struct.pack("!HHHH", 67, 68, 8 + len(dhcp), 0) + dhcp
+            ip_hdr = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0,
+                                           socket.inet_aton("192.168.77.1"), socket.inet_aton("255.255.255.255")))
+            ip_hdr[10:12] = struct.pack("!H", _checksum(bytes(ip_hdr)))
+            return dst_mac + b"\x00\xe0\xfc\x77\x00\x01" + struct.pack("!H", 0x0800) + bytes(ip_hdr) + udp
+
+        fabric = NetFabric()
+        fabric.start()
+        with tempfile.TemporaryDirectory() as tmp:
+            pc = NativeHost("pc1", "PC1", resolve_model("PC"), Path(tmp) / "pc1", fabric, mac="00:e0:fc:77:00:10")
+            try:
+                def _fake_srv(frame: bytes) -> None:
+                    res = _parse_req(frame)
+                    if not res:
+                        return
+                    mtype, xid, chaddr, _ciaddr = res
+                    seen_types.append(mtype)
+                    if mtype == DHCP_DISCOVER:
+                        fabric.send_from("srv", "GE0/0/0", _build_reply(DHCP_OFFER, xid, chaddr, b"\xff" * 6))
+                    elif mtype == DHCP_REQUEST:
+                        fabric.send_from("srv", "GE0/0/0", _build_reply(DHCP_ACK, xid, chaddr, b"\xff" * 6))
+
+                fabric.register_callback_port("srv", "GE0/0/0", _fake_srv)
+                pc.start()
+                fabric.connect("pc1", "Ethernet0/0/1", "srv", "GE0/0/0")
+
+                out = pc.exec_line("ipconfig /renew")
+                self.assertIn("DHCP bound: 192.168.77.50/24", out)
+                self.assertEqual(pc.ip_addr, "192.168.77.50")
+                self.assertEqual(pc.gateway, "192.168.77.1")
+                self.assertEqual(pc.dns, "223.5.5.5, 8.8.8.8")
+                self.assertEqual(pc.dhcp_server, "192.168.77.1")
+                self.assertEqual(pc.dhcp_lease, 3600)
+                self.assertEqual(pc.ip_mode, "dhcp")
+                self.assertEqual(seen_types[:2], [DHCP_DISCOVER, DHCP_REQUEST])
+
+                st = pc.exec_line("dhcp status")
+                self.assertIn("DHCP", st)
+                self.assertIn("bound", st)
+                self.assertIn("3600s", st)
+
+                rel_out = pc.exec_line("ipconfig /release")
+                self.assertIn("released", rel_out)
+                self.assertEqual(pc.ip_addr, "")
+                self.assertEqual(pc.dhcp_status, "released")
+                self.assertEqual(seen_types[-1], DHCP_RELEASE)
+
+                # .topo import honors -simpc_dhcp_state 1 and AR2220 GE0/0/0..2
+                xml_text = (
+                    '<?xml version="1.0" encoding="utf-8" ?>\n'
+                    '<topo version="1.3.00.100"><devices>'
+                    '<dev id="11111111-1111-1111-1111-111111111111" name="PC_D" model="PC" '
+                    'settings=" -simpc_dhcp_state 1 " cx="10" cy="10">'
+                    '<slot number="slot17" isMainBoard="1"><interface sztype="Ethernet" interfacename="Ethernet" count="1"/></slot></dev>'
+                    '<dev id="22222222-2222-2222-2222-222222222222" name="R_GE" model="AR2220" cx="100" cy="10">'
+                    '<slot number="slot17" isMainBoard="1"><interface sztype="Ethernet" interfacename="GE" count="3"/></slot></dev>'
+                    '</devices><lines>'
+                    '<line srcDeviceID="11111111-1111-1111-1111-111111111111" destDeviceID="22222222-2222-2222-2222-222222222222">'
+                    '<interfacePair lineName="Copper" srcIndex="0" tarIndex="0"/></line>'
+                    '</lines><txttips/></topo>'
+                )
+                tp = Path(tmp) / "dhcp_ar2220.topo"
+                tp.write_text(xml_text, encoding="utf-8")
+                imported = Topology.import_topo(tp)
+                self.assertEqual(imported.resolve_node("PC_D").settings.get("ip_mode"), "dhcp")
+                self.assertEqual(imported.links[0].b_if, "GE0/0/0")
+            finally:
+                pc.stop()
+                fabric.stop()
+
     def test_mac_uniqueness_fabric_restart_and_tracert(self) -> None:
         import struct
 
@@ -364,6 +542,17 @@ class TestWineSwitchHelpers(unittest.TestCase):
         for sym in _WINPCAP_EXPORTS:
             self.assertIn(sym.encode("ascii") + b"\x00", raw)
         self.assertIn(b"4.1.0.2980\x00", raw)
+
+    def test_vrp_ready_prompt_matches_custom_sysname(self) -> None:
+        from ensp_linux.wine_switch import _is_vrp_ready_prompt
+
+        self.assertTrue(_is_vrp_ready_prompt(b"Press ENTER\r\n<Huawei>", (b"<Huawei>",)))
+        self.assertTrue(_is_vrp_ready_prompt(b"\r\n<HZ-HZCampus-Acc01-S5731>", (b"<Huawei>",)))
+        self.assertTrue(_is_vrp_ready_prompt(b"\r\n[Core-SW1]", (b"<Huawei>",)))
+        self.assertTrue(_is_vrp_ready_prompt(b"\r\n<FW_Edge.1>  \x00", (b"<Huawei>",)))
+        self.assertFalse(_is_vrp_ready_prompt(b"Press ENTER to get started.\r\n", (b"<Huawei>",)))
+        self.assertFalse(_is_vrp_ready_prompt(b"\r\n[V200R003C00]", (b"<Huawei>",)))
+        self.assertFalse(_is_vrp_ready_prompt(b"#####\r\n", (b"<Huawei>",)))
 
     def test_switch_backend_selection(self) -> None:
         from unittest import mock

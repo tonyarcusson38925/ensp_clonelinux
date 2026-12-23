@@ -2,6 +2,23 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.6] - 2026-12-23
+
+### Added
+- **PC / Server 原生 DHCPv4 客户端**：在 `NativeHost` 中实现完整 RFC 2131 DORA（`Discover` / `Offer` / `Request` / `Ack`）与 `DHCPRELEASE`（真实 Ethernet/IPv4/UDP 68↔67，含 UDP 伪首部校验和，无 IP 状态下直接接收 DHCP 响应），支持 `ipconfig /all`、`ipconfig /renew`、`ipconfig /release`、`dhcp [renew|release|status]` CLI 命令；`LabManager`、`host.json` 与画布角标完整持久化并展示 `ip_mode` 与 `dns`；`.topo` 导入识别 `-simpc_dhcp_state 1`；设备启动且处于 DHCP 模式时自动发起获取租约。
+- **PC 图形化配置 DHCP 交互**：`HostConfigDialog` 新增 `Static / DHCP` 模式切换、`DNS` 字段、DHCP 状态栏与 `获取/续约` / `释放租约` 按钮，工具页新增 `ipconfig /renew` 与 `ipconfig /release` 快捷按钮。
+- **QEMU `resource.cfg` 扩展板卡 `slotinfo` 支持**：`DeviceModel` 新增 `slot_info` 字段，`_build_resource_cfg()` 自动输出 `slotinfo[<slot>] = <card_type>`，打通 AR 路由器扩展 `4GEW-T`（`slotinfo[3] = 9`）板卡。
+
+### Fixed
+- **AR 路由器全部误用 AR201（`device_type=33`）导致 `Vlanif` 不支持 `nat outbound`**：依据 `eNSP_Client.exe` 与实机验证拆分为真实型号——`AR1220=8`（2× 三层 `GE0/0/0..1` + 8× 二层 `Ethernet0/0/0..7`）、`AR2220=3` / `AR2240=4` / `AR3260=5`（`GE0/0/0..2` + `4GEW-T` `GE4/0/0..3`，共 7 个三层路由口，全部支持 `nat outbound` / `nat server` / `nat static`），并保留显式 `AR201=33` 型号；`resolve_interface()` 与 `.topo` 导入仅在包含 `Ethernet0/0/8` 的型号上做 fallback。
+- **WLAN 设备 `device_type` 错配**：依据官方 `assets/templates/resource_*.cfg` 修正 `AC6605`（`33 → 22`，并补齐 `_ac6605_interfaces()` 24 口 `GigabitEthernet` 模板）、`AP6050DN`（`111 → 258`）与 `AD9430DN`（`111 → 245`）。
+- **Wine 交换机/防火墙自定义 `sysname` 导致开机一直自动回车**：`wine_switch.py` 原先仅匹配固定 `b"<Huawei>"`，设备保存自定义主机名后长期停在 `booting` 并每 1.2 秒发送 `\r\n`。现新增 `_is_vrp_ready_prompt()` 正则识别任意自定义用户视图/系统视图提示符（排除 `[V200R003C00]` 版本头与 `\x00`），并在应用启动配置期间暂停探测回车。
+
+### Tests
+- 新增/更新模型与 `slotinfo` 测试、DHCPv4 DORA/释放与 `.topo` 导入测试、GUI DHCP 模式切换测试以及 `_is_vrp_ready_prompt` 回归测试（共 25 项全部通过）；并通过双 `AR1220 (dt=8)` 互通集成测试及 `AR2220 (dt=3, 4GEW-T)` NAT+DHCP+Ping、`AC6605 (dt=22)`、`AP6050DN (dt=258)`、`AD9430DN (dt=245)` 真机启动验证。
+
+---
+
 ## [0.2.5] - 2026-12-23
 
 ### Added
