@@ -60,7 +60,7 @@ def _cmd_examples(_args: argparse.Namespace) -> int:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     p = Path(args.file)
-    topo = Topology(name=args.name or p.stem.replace(".ensp", ""))
+    topo = Topology(name=args.name or p.stem)
     topo.save(p)
     print(f"Created topology: {p}")
     return 0
@@ -75,9 +75,21 @@ def _cmd_import_topo(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_topo(args: argparse.Namespace) -> int:
-    topo = Topology.load(args.src)
-    dst = topo.export_topo(args.dst)
-    print(f"Exported -> {dst}")
+    src = Path(args.src)
+    dst_path = Path(args.dst)
+    topo = Topology.load(src)
+    lab_dir = None
+    for cand in (_lab_dir_for(src, topo), PROJECTS_DIR / topo.name):
+        if (cand / "nodes").is_dir():
+            lab_dir = cand
+            break
+    exported: dict[str, Path] = {}
+    if lab_dir is not None:
+        mgr = LabManager(topo, lab_dir=lab_dir)
+        exported = mgr.export_device_configs(dst_path.parent, update_startup_cfg=False)
+    dst = topo.export_topo(dst_path, skip_cfg_nodes=set(exported))
+    extra = f" ({len(exported)} device configs synced)" if exported else ""
+    print(f"Exported -> {dst}{extra}")
     return 0
 
 
@@ -356,17 +368,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex = sub.add_parser("examples", help="List official eNSP example .topo files")
     p_ex.set_defaults(func=_cmd_examples)
 
-    p_init = sub.add_parser("init", help="Create a new topology file")
-    p_init.add_argument("file", help="Path to .ensp.json")
+    p_init = sub.add_parser("init", help="Create a new .topo topology file")
+    p_init.add_argument("file", help="Path to .topo file")
     p_init.add_argument("--name", help="Topology name")
     p_init.set_defaults(func=_cmd_init)
 
-    p_imp = sub.add_parser("import-topo", help="Convert eNSP .topo XML to .ensp.json")
+    p_imp = sub.add_parser("import-topo", help="Normalize/copy an eNSP .topo XML file")
     p_imp.add_argument("src")
     p_imp.add_argument("dst")
     p_imp.set_defaults(func=_cmd_import_topo)
 
-    p_exp = sub.add_parser("export-topo", help="Export .ensp.json to eNSP .topo XML")
+    p_exp = sub.add_parser("export-topo", help="Export .topo XML together with saved device configs")
     p_exp.add_argument("src")
     p_exp.add_argument("dst")
     p_exp.set_defaults(func=_cmd_export_topo)

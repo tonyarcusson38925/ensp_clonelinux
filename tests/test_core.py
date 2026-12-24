@@ -70,12 +70,17 @@ class TestModelsAndTopology(unittest.TestCase):
         self.assertEqual(link.b_node, sw1.id)
 
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "lab.ensp.json"
+            p = Path(tmp) / "unit_lab.topo"
             topo.save(p)
             loaded = Topology.load(p)
             self.assertEqual(loaded.name, "unit_lab")
             self.assertEqual(len(loaded.nodes), 2)
             self.assertEqual(len(loaded.links), 1)
+
+            with self.assertRaises(ValueError):
+                topo.save(Path(tmp) / "legacy.ensp.json")
+            with self.assertRaises(ValueError):
+                Topology.load(Path(tmp) / "legacy.ensp.json")
 
             xml_p = Path(tmp) / "lab.topo"
             loaded.export_topo(xml_p)
@@ -295,8 +300,8 @@ class TestNativeHostsAndFabric(unittest.TestCase):
                 self.assertEqual(cfg["gateway"], "192.168.10.1")
                 self.assertEqual(cfg["mac"], "00:e0:fc:12:34:56")
 
-                # Persistence in topology JSON
-                topo_path = Path(tmp) / "lab.ensp.json"
+                # Persistence in topology .topo XML
+                topo_path = Path(tmp) / "lab.topo"
                 topo.save(topo_path)
                 reloaded = Topology.load(topo_path)
                 r_pc = reloaded.resolve_node("Client1")
@@ -556,7 +561,7 @@ class TestCliWorkflow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ)
             env["ENSP_PROJECTS_DIR"] = str(Path(tmp) / "projects")
-            lab = str(Path(tmp) / "cli_lab.ensp.json")
+            lab = str(Path(tmp) / "cli_lab.topo")
             subprocess.run([ensp_bin, "init", lab, "--name", "cli_lab"], check=True, env=env, stdout=subprocess.DEVNULL)
             subprocess.run([ensp_bin, "add-node", lab, "Hub", "--name", "HUB1"], check=True, env=env, stdout=subprocess.DEVNULL)
             subprocess.run([ensp_bin, "add-node", lab, "PC", "--name", "PC1"], check=True, env=env, stdout=subprocess.DEVNULL)
@@ -829,4 +834,76 @@ return
             finally:
                 mgr.stop_all()
             self.assertFalse(mgr.runtime_state_path().exists())
+
+    def test_flash_efz_codec_roundtrip(self) -> None:
+        from ensp_linux.startup_cfg import decode_flash_efz, encode_flash_efz
+
+        raw = bytearray(b"\xff" * (16 * 1024))
+        raw[0:24] = b"\x00\x10\x00\x80" + b"header-data-12345678"
+        raw[4096:4120] = b"PK\x03\x04" + b"fake-zip-payload-123"
+        raw[12288:12304] = b"tail-block-bytes"
+        efz = encode_flash_efz(bytes(raw))
+        self.assertTrue(efz.startswith(b"eNSP"))
+        self.assertEqual(decode_flash_efz(efz), bytes(raw))
+        with self.assertRaises(ValueError):
+            encode_flash_efz(b"\xff" * 15)
+
+    def test_export_topo_overwrites_stale_sibling_cfg(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src_cfg = tdir / "src_vrpcfg.zip"
+            src_cfg.write_bytes(b"NEW_CFG")
+            topo = Topology("overwrite_test")
+            r = topo.add_node("AR2220", name="R1")
+            r.startup_cfg = str(src_cfg)
+
+            out_dir = tdir / "out"
+            stale = out_dir / r.id / "src_vrpcfg.zip"
+            stale.parent.mkdir(parents=True)
+            stale.write_bytes(b"OLD_CFG")
+
+            topo.export_topo(out_dir / "overwrite_test.topo")
+            self.assertEqual(stale.read_bytes(), b"NEW_CFG")
+
+            # skip_cfg_nodes protects freshly synced device configs from being clobbered by old startup_cfg
+            stale.write_bytes(b"FRESH_EXPORTED_CFG")
+            topo.export_topo(out_dir / "overwrite_test.topo", skip_cfg_nodes={r.id})
+            self.assertEqual(stale.read_bytes(), b"FRESH_EXPORTED_CFG")
+
+    def test_export_device_configs_writes_vrpcfg_and_flash_efz(self) -> None:
+        from ensp_linux.startup_cfg import decode_flash_efz, needs_apply
+        from ensp_linux.vm import LabManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            lab_dir = tdir / "lab"
+            topo_dir = tdir / "topo"
+            topo = Topology("export_cfg_test")
+            r = topo.add_node("AR2220", name="R1")
+            sw = topo.add_node("S5700", name="SW1")
+
+            r_dir = lab_dir / "nodes" / r.id
+            r_dir.mkdir(parents=True)
+            (r_dir / "vrpcfg.zip").write_bytes(b"FAKE_VRPCFG_ZIP")
+
+            sw_dir = lab_dir / "nodes" / sw.id
+            sw_dir.mkdir(parents=True)
+            raw_flash = bytearray(b"\xff" * 4096)
+            raw_flash[0:16] = b"SWITCH_FLASH_001"
+            raw_flash[2048:2064] = b"VRPCFG_MARKER_02"
+            (sw_dir / "flash.dat").write_bytes(bytes(raw_flash))
+
+            mgr = LabManager(topo, lab_dir=lab_dir)
+            exported = mgr.export_device_configs(topo_dir, use_disk_fallback=False)
+
+            r_out = topo_dir / r.id / "vrpcfg.zip"
+            sw_out = topo_dir / sw.id / "flash.efz"
+            self.assertEqual(exported[r.id], r_out)
+            self.assertEqual(exported[sw.id], sw_out)
+            self.assertEqual(r_out.read_bytes(), b"FAKE_VRPCFG_ZIP")
+            self.assertEqual(decode_flash_efz(sw_out.read_bytes()), bytes(raw_flash))
+            self.assertEqual(r.startup_cfg, str(r_out))
+            self.assertEqual(sw.startup_cfg, str(sw_out))
+            # Marked applied in the node work dir so next boot does not replay over CLI
+            self.assertFalse(needs_apply(r_dir, r_out))
 

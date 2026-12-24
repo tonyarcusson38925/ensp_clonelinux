@@ -11,6 +11,7 @@ from .hosts import NativeHost, NativeHubBridge, normalize_mac, prefix_to_mask
 
 log = logging.getLogger(__name__)
 from .net_fabric import NetFabric
+from .startup_cfg import atomic_write_bytes, encode_flash_efz, extract_vrpcfg_from_qcow2, mark_applied
 from .topology import NodeConfig, Topology
 from .vrp_agent import QemuVrpRunner
 from .wine_firewall import WineFirewallRunner
@@ -206,6 +207,85 @@ class LabManager:
                     "gateway": cfg["gateway"],
                     "dns": cfg["dns"],
                 }
+
+    def export_device_configs(
+        self,
+        topo_dir: Path,
+        *,
+        use_disk_fallback: bool = True,
+        update_startup_cfg: bool = True,
+    ) -> dict[str, Path]:
+        """Persist latest device configs into Windows-eNSP-compatible ``<topo_dir>/<node_id>/`` folders.
+
+        - QEMU VRP routers (``qemu_vrp``): downloads ``vrpcfg.zip`` over FTP when running, or extracts
+          from ``disk.qcow2`` when stopped, or falls back to cached ``wdir/vrpcfg.zip``.
+        - Wine switches / firewalls (``wine_switch``, ``wine_fw``): encodes ``wdir/flash.dat`` into
+          native Windows eNSP ``flash.efz``.
+        """
+        exported: dict[str, Path] = {}
+        with self._lock:
+            runners = dict(self.runners)
+
+        for node in list(self.topo.nodes):
+            m = node.model_def()
+            wdir = self.lab_dir / "nodes" / node.id
+            runner = runners.get(node.id)
+
+            if m.backend == "qemu_vrp":
+                cfg_bytes: bytes | None = None
+                is_running = isinstance(runner, QemuVrpRunner) and runner.state == "running"
+                if is_running:
+                    pulled = runner.pull_saved_config()
+                    if pulled is not None and pulled.is_file():
+                        try:
+                            cfg_bytes = pulled.read_bytes()
+                        except OSError:
+                            cfg_bytes = None
+                elif use_disk_fallback:
+                    qcow = wdir / "disk.qcow2"
+                    if qcow.is_file():
+                        cfg_bytes = extract_vrpcfg_from_qcow2(qcow)
+                        if cfg_bytes:
+                            try:
+                                atomic_write_bytes(wdir / "vrpcfg.zip", cfg_bytes)
+                            except OSError:
+                                pass
+                if not cfg_bytes:
+                    cached = wdir / "vrpcfg.zip"
+                    if cached.is_file():
+                        try:
+                            cfg_bytes = cached.read_bytes()
+                        except OSError:
+                            cfg_bytes = None
+                if cfg_bytes:
+                    dst = topo_dir / node.id / "vrpcfg.zip"
+                    try:
+                        atomic_write_bytes(dst, cfg_bytes)
+                        exported[node.id] = dst
+                        if update_startup_cfg:
+                            node.startup_cfg = str(dst)
+                            # Already present in this node's own saved disk/config; avoid replaying over CLI
+                            if wdir.is_dir():
+                                mark_applied(wdir, dst)
+                    except OSError as exc:
+                        log.warning("Failed to export vrpcfg.zip for %s: %s", node.name, exc)
+
+            elif m.backend in ("wine_switch", "wine_fw"):
+                flash_dat = wdir / "flash.dat"
+                if not flash_dat.is_file():
+                    continue
+                try:
+                    raw = flash_dat.read_bytes()
+                    efz = encode_flash_efz(raw)
+                    dst = topo_dir / node.id / "flash.efz"
+                    atomic_write_bytes(dst, efz)
+                    exported[node.id] = dst
+                    if update_startup_cfg:
+                        node.startup_cfg = str(dst)
+                except Exception as exc:
+                    log.warning("Failed to export flash.efz for %s: %s", node.name, exc)
+
+        return exported
 
     def node_state(self, node_id: str) -> str:
         r = self.runners.get(node_id)

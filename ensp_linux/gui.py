@@ -2212,9 +2212,7 @@ class EnspWindow(Gtk.ApplicationWindow):
     def _on_open_dialog(self) -> None:
         dlg = Gtk.FileDialog(title=self._tr("open"))
         flt = Gtk.FileFilter()
-        flt.set_name("eNSP Topology (*.ensp.json, *.topo)")
-        flt.add_pattern("*.ensp.json")
-        flt.add_pattern("*.json")
+        flt.set_name("eNSP Topology (*.topo)")
         flt.add_pattern("*.topo")
         store = Gio.ListStore.new(Gtk.FileFilter)
         store.append(flt)
@@ -2237,9 +2235,11 @@ class EnspWindow(Gtk.ApplicationWindow):
         self.manager.sync_host_settings()
         if self.topo_path is not None:
             try:
+                exported = self.manager.export_device_configs(self.topo_path.parent)
                 self.topo.save(self.topo_path)
                 self._mark_dirty(False)
-                self._set_status(f"Saved {self.topo_path}")
+                suffix = f" ({len(exported)} device configs synced)" if exported else ""
+                self._set_status(f"Saved {self.topo_path}{suffix}")
             except Exception as exc:
                 self._set_status(f"Save error: {exc}")
             return
@@ -2248,16 +2248,21 @@ class EnspWindow(Gtk.ApplicationWindow):
     def _on_save_as(self) -> None:
         self.manager.sync_host_settings()
         dlg = Gtk.FileDialog(title=self._tr("save_as"))
-        dlg.set_initial_name(f"{self.topo.name}.ensp.json")
+        dlg.set_initial_name(f"{self.topo.name}.topo")
 
         def _done(d, res):
             try:
                 f = d.save_finish(res)
                 if f:
-                    self.topo_path = Path(f.get_path())
+                    target = Path(f.get_path())
+                    if target.suffix.lower() != ".topo":
+                        target = target.with_suffix(".topo")
+                    self.topo_path = target
+                    exported = self.manager.export_device_configs(self.topo_path.parent)
                     self.topo.save(self.topo_path)
                     self._mark_dirty(False)
-                    self._set_status(f"Saved {self.topo_path}")
+                    suffix = f" ({len(exported)} device configs synced)" if exported else ""
+                    self._set_status(f"Saved {self.topo_path}{suffix}")
             except GLib.Error:
                 pass
             except Exception as exc:
@@ -2275,8 +2280,11 @@ class EnspWindow(Gtk.ApplicationWindow):
             try:
                 f = d.save_finish(res)
                 if f:
-                    out = self.topo.export_topo(Path(f.get_path()))
-                    self._set_status(f"Exported {out}")
+                    dst_path = Path(f.get_path())
+                    exported = self.manager.export_device_configs(dst_path.parent, update_startup_cfg=False)
+                    out = self.topo.export_topo(dst_path, skip_cfg_nodes=set(exported))
+                    suffix = f" ({len(exported)} device configs synced)" if exported else ""
+                    self._set_status(f"Exported {out}{suffix}")
             except GLib.Error:
                 pass
             except Exception as exc:

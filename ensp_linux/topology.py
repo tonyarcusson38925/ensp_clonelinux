@@ -329,44 +329,18 @@ class Topology:
     def remove_link(self, link_id: str) -> None:
         self.links = [l for l in self.links if l.id != link_id]
 
-    def to_dict(self) -> dict:
-        return {
-            "name": self.name,
-            "version": self.version,
-            "topo_version": self.topo_version,
-            "nodes": [asdict(n) for n in self.nodes],
-            "links": [asdict(l) for l in self.links],
-            "notes": [asdict(t) for t in self.notes],
-            "shapes": [asdict(s) for s in self.shapes],
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "Topology":
-        return cls(
-            name=data.get("name", "untitled"),
-            version=int(data.get("version", 1)),
-            topo_version=str(data.get("topo_version", "1.3.00.100")),
-            nodes=[NodeConfig(**n) for n in data.get("nodes", [])],
-            links=[LinkConfig(**l) for l in data.get("links", [])],
-            notes=[TextNote(**t) for t in data.get("notes", [])],
-            shapes=[TopoShape(**s) for s in data.get("shapes", [])],
-        )
-
     def save(self, path: str | Path) -> Path:
         p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if p.suffix.lower() == ".topo":
-            return self.export_topo(p)
-        p.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-        return p
+        if p.suffix.lower() != ".topo":
+            raise ValueError(f"Only .topo topology format is supported (got '{p.name}')")
+        return self.export_topo(p)
 
     @classmethod
     def load(cls, path: str | Path) -> "Topology":
         p = Path(path)
-        if p.suffix.lower() == ".topo":
-            return cls.import_topo(p)
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return cls.from_dict(data)
+        if p.suffix.lower() != ".topo":
+            raise ValueError(f"Only .topo topology format is supported (got '{p.name}')")
+        return cls.import_topo(p)
 
     @classmethod
     def import_topo(cls, path: str | Path) -> "Topology":
@@ -607,10 +581,11 @@ class Topology:
                 )
         return topo
 
-    def export_topo(self, path: str | Path) -> Path:
+    def export_topo(self, path: str | Path, *, skip_cfg_nodes: set[str] | None = None) -> Path:
         import shutil
 
         p = Path(path)
+        skip_ids = skip_cfg_nodes or set()
         p.parent.mkdir(parents=True, exist_ok=True)
         root = ET.Element("topo", version=self.topo_version or "1.3.00.100")
         devs_el = ET.SubElement(root, "devices")
@@ -643,11 +618,11 @@ class Topology:
             dev_el = ET.SubElement(devs_el, "dev", **dev_attrs)
 
             # Copy external startup config into Windows eNSP sibling folder <topo_dir>/<node_id>/
-            if n.startup_cfg:
+            if n.startup_cfg and n.id not in skip_ids:
                 sc_path = Path(n.startup_cfg)
                 dst_dir = p.parent / n.id
                 dst_file = dst_dir / sc_path.name
-                if sc_path.is_file() and sc_path.resolve() != dst_file.resolve() and not dst_file.exists():
+                if sc_path.is_file() and sc_path.resolve() != dst_file.resolve():
                     try:
                         dst_dir.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(sc_path, dst_file)

@@ -72,18 +72,18 @@
 4. **命令行管理实验**：
    ```bash
    ./ensp models
-   ./ensp init lab.ensp.json --name mylab
-   ./ensp add-node lab.ensp.json AR1220 --name R1
-   ./ensp add-node lab.ensp.json S5700 --name LSW1
-   ./ensp add-node lab.ensp.json USG5500 --name FW1
-   ./ensp add-node lab.ensp.json PC --name PC1
-   ./ensp add-link lab.ensp.json R1:GE0/0/0 LSW1:GE0/0/1
-   ./ensp add-link lab.ensp.json LSW1:GE0/0/2 PC1:Ethernet0/0/1
-   ./ensp up -d lab.ensp.json
-   ./ensp status lab.ensp.json
-   ./ensp console lab.ensp.json R1
-   ./ensp capture start lab.ensp.json R1:GE0/0/0 --out r1.pcap
-   ./ensp down lab.ensp.json
+   ./ensp init lab.topo --name mylab
+   ./ensp add-node lab.topo AR1220 --name R1
+   ./ensp add-node lab.topo S5700 --name LSW1
+   ./ensp add-node lab.topo USG5500 --name FW1
+   ./ensp add-node lab.topo PC --name PC1
+   ./ensp add-link lab.topo R1:GE0/0/0 LSW1:GE0/0/1
+   ./ensp add-link lab.topo LSW1:GE0/0/2 PC1:Ethernet0/0/1
+   ./ensp up -d lab.topo
+   ./ensp status lab.topo
+   ./ensp console lab.topo R1
+   ./ensp capture start lab.topo R1:GE0/0/0 --out r1.pcap
+   ./ensp down lab.topo
    ```
 
 ### 项目结构
@@ -170,18 +170,18 @@ python3 -m unittest discover -s tests -v
 4. Or manage labs from the CLI:
    ```bash
    ./ensp models
-   ./ensp init lab.ensp.json --name mylab
-   ./ensp add-node lab.ensp.json AR1220 --name R1
-   ./ensp add-node lab.ensp.json S5700 --name LSW1
-   ./ensp add-node lab.ensp.json USG5500 --name FW1
-   ./ensp add-node lab.ensp.json PC --name PC1
-   ./ensp add-link lab.ensp.json R1:GE0/0/0 LSW1:GE0/0/1
-   ./ensp add-link lab.ensp.json LSW1:GE0/0/2 PC1:Ethernet0/0/1
-   ./ensp up -d lab.ensp.json
-   ./ensp status lab.ensp.json
-   ./ensp console lab.ensp.json R1
-   ./ensp capture start lab.ensp.json R1:GE0/0/0 --out r1.pcap
-   ./ensp down lab.ensp.json
+   ./ensp init lab.topo --name mylab
+   ./ensp add-node lab.topo AR1220 --name R1
+   ./ensp add-node lab.topo S5700 --name LSW1
+   ./ensp add-node lab.topo USG5500 --name FW1
+   ./ensp add-node lab.topo PC --name PC1
+   ./ensp add-link lab.topo R1:GE0/0/0 LSW1:GE0/0/1
+   ./ensp add-link lab.topo LSW1:GE0/0/2 PC1:Ethernet0/0/1
+   ./ensp up -d lab.topo
+   ./ensp status lab.topo
+   ./ensp console lab.topo R1
+   ./ensp capture start lab.topo R1:GE0/0/0 --out r1.pcap
+   ./ensp down lab.topo
    ```
 
 ### Project Layout
