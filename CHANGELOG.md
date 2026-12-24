@@ -2,6 +2,24 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.8] - 2026-12-24
+
+### Added
+- **保存/导出自动同步设备配置到拓扑目录**：在 `startup_cfg.py` 新增 `atomic_write_bytes()`、字节级对齐原版 Windows eNSP 的 `encode_flash_efz()` / `decode_flash_efz()`（32MB `flash.dat` 编码约 `2.5ms`），以及关机状态下从 `disk.qcow2` 提取 `dev/download/vrpcfg.zip` 的 `extract_vrpcfg_from_qcow2()`（依赖 `qemu-img` + `7z`）。
+- **`LabManager.export_device_configs()`**：统一同步 `qemu_vrp` 路由器的 `vrpcfg.zip`（运行中 FTP 拉取、关机从镜像提取、兜底读缓存）及 `wine_switch` / `wine_fw` 交换机与防火墙的 `flash.efz` 到 `<topo_dir>/<node_id>/`，并在本地保存时调用 `mark_applied()` 避免下次启动重复通过 CLI 灌入配置；接入 GUI 的保存 / 另存为 / 导出 `.topo` 与 CLI `./ensp export-topo`。
+
+### Fixed
+- **`export_topo()` 跳过已存在旧配置及覆盖刚导出配置**：移除 `and not dst_file.exists()` 允许新版配置覆盖旧文件，并新增 `skip_cfg_nodes` 参数防止导出时旧 `node.startup_cfg` 反向覆盖刚刚同步的最新配置。
+
+### Changed
+- **全面移除 `.ensp.json`，统一使用 `.topo`**：删除 `Topology.to_dict()` / `from_dict()`，`save()` 与 `load()` 仅接受 `.topo`（其余后缀抛出 `ValueError`）；GUI 打开/另存为对话框、CLI 帮助文案及 `README.md` 示例均统一为 `.topo`。
+
+### Tests
+- 新增 `test_flash_efz_codec_roundtrip`、`test_export_topo_overwrites_stale_sibling_cfg`（含 `skip_cfg_nodes`）与 `test_export_device_configs_writes_vrpcfg_and_flash_efz`；既有 3 条读写用例迁移至 `.topo` 并补充拒绝 `.ensp.json` 断言。`test_core.py` + `test_gui.py` 共 **28/28** 通过。
+- 经 `./ensp export-topo` 端到端实测及真实 Windows 版 eNSP（`windows10` 容器）打开验证通过（5 台 `vrpcfg.zip` + 4 台 `flash.efz` 全部正常加载）。
+
+---
+
 ## [0.2.7] - 2026-12-23
 
 ### Added
