@@ -14,6 +14,7 @@ class InterfaceDef:
     mod_id: int = 0
     port_id: int = 0
     phy_id: int = 1
+    panel_port: int = 0
 
 
 @dataclass(frozen=True)
@@ -201,20 +202,80 @@ def _ge_interfaces(count: int, start_num: int = 1, slot_prefix: str = "GE0/0/") 
 def _s3700_interfaces() -> tuple[InterfaceDef, ...]:
     ifaces = [
         InterfaceDef(name=f"Ethernet0/0/{i + 1}", short=f"E0/0/{i + 1}", slot_index=i)
-        for i in range(24)
+        for i in range(22)
     ]
     ifaces.extend(
-        InterfaceDef(name=f"GE0/0/{j + 1}", short=f"GE0/0/{j + 1}", slot_index=24 + j)
+        InterfaceDef(name=f"GE0/0/{j + 1}", short=f"GE0/0/{j + 1}", slot_index=22 + j)
         for j in range(2)
     )
     return tuple(ifaces)
 
 
-def _ap_interfaces() -> tuple[InterfaceDef, ...]:
-    return (
-        InterfaceDef(name="GE0/0/0", short="GE0/0/0", slot_index=0, port_name="GE", cpu_port=0, encap_flag=0, engine_type=1, port_type=1, mod_id=1, port_id=0, phy_id=1),
-        InterfaceDef(name="Wlan-Radio0/0/0", short="Radio0", slot_index=1, port_name="Wlan-Radio", cpu_port=1, encap_flag=0, engine_type=1, port_type=16, mod_id=1, port_id=1, phy_id=1),
-        InterfaceDef(name="Wlan-Radio0/0/1", short="Radio1", slot_index=2, port_name="Wlan-Radio", cpu_port=2, encap_flag=0, engine_type=1, port_type=16, mod_id=1, port_id=2, phy_id=2),
+def _ap_interfaces(
+    ge_cpu_ports: tuple[int, ...] = (0,),
+    phy_overrides: dict[int, int] | None = None,
+    radio_count: int = 2,
+    radio_panel_ports: tuple[int, ...] | None = None,
+) -> tuple[InterfaceDef, ...]:
+    ifaces: list[InterfaceDef] = []
+    overrides = phy_overrides or {}
+    for i, cpu in enumerate(ge_cpu_ports):
+        phy = overrides.get(i, cpu)
+        ifaces.append(
+            InterfaceDef(
+                name=f"GE0/0/{i}",
+                short=f"GE0/0/{i}",
+                slot_index=i,
+                port_name="GE",
+                cpu_port=cpu,
+                encap_flag=0,
+                engine_type=1,
+                port_type=1,
+                mod_id=1,
+                port_id=cpu,
+                phy_id=phy,
+            )
+        )
+    base = len(ifaces)
+    for r in range(radio_count):
+        r_panel = radio_panel_ports[r] if (radio_panel_ports and r < len(radio_panel_ports)) else 0
+        ifaces.append(
+            InterfaceDef(
+                name=f"Wlan-Radio0/0/{r}",
+                short=f"Radio{r}",
+                slot_index=base + r,
+                port_name="Wlan-Radio",
+                cpu_port=1 + r,
+                encap_flag=0,
+                engine_type=1,
+                port_type=16,
+                mod_id=1,
+                port_id=1 + r,
+                phy_id=1 + r,
+                panel_port=r_panel,
+            )
+        )
+    return tuple(ifaces)
+
+
+def _ad9430dn_interfaces() -> tuple[InterfaceDef, ...]:
+    """Build AD9430DN interface list matching resource_ad9430DN.cfg (device_type=245)."""
+    return tuple(
+        InterfaceDef(
+            name=f"GE0/0/{i}",
+            short=f"GE0/0/{i}",
+            slot_index=i,
+            port_name="GE",
+            cpu_port=i,
+            encap_flag=0,
+            engine_type=1,
+            port_type=1,
+            mod_id=1,
+            port_id=i,
+            phy_id=0 if i == 6 else i,
+            panel_port=i,
+        )
+        for i in range(28)
     )
 
 
@@ -340,7 +401,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         icon_file="AP2030.png",
         default_prefix="AP",
         description="Huawei AP2030DN Access Point (QEMU/KVM)",
-        interfaces=_ap_interfaces(),
+        interfaces=_ap_interfaces((0, 10, 11, 12, 13), phy_overrides={0: 1}),
     ),
     "AP6050DN": DeviceModel(
         model="AP6050DN",
@@ -352,7 +413,19 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         icon_file="AP6050.png",
         default_prefix="AP",
         description="Huawei AP6050DN Access Point (QEMU/KVM)",
-        interfaces=_ap_interfaces(),
+        interfaces=_ap_interfaces((0, 10)),
+    ),
+    "AP7050DE": DeviceModel(
+        model="AP7050DE",
+        category="wlan",
+        backend="qemu_vrp",
+        ram_mb=530,
+        base_image="WLAN_AP_Base.qcow2",
+        device_type_id=261,
+        icon_file="AP7050.png",
+        default_prefix="AP",
+        description="Huawei AP7050DE Access Point (QEMU/KVM)",
+        interfaces=_ap_interfaces((0, 10)),
     ),
     "AD9430DN": DeviceModel(
         model="AD9430DN",
@@ -364,7 +437,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         icon_file="AD9430.png",
         default_prefix="AD",
         description="Huawei AD9430DN Agile Distributed AP (QEMU/KVM)",
-        interfaces=_ap_interfaces(),
+        interfaces=_ad9430dn_interfaces(),
     ),
     "USG5500": DeviceModel(
         model="USG5500",
@@ -399,7 +472,7 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
         device_type_id=202,
         icon_file="server.svg",
         default_prefix="Server",
-        description="Virtual Server (IPv4/ARP/ICMP/DHCP/tracert, GUI config)",
+        description="Virtual Server (IPv4/ARP/ICMP/DHCP/TCP/HTTP:80/tracert, GUI config)",
         interfaces=(InterfaceDef(name="Ethernet0/0/1", short="E0/0/1", slot_index=0),),
     ),
     "Hub": DeviceModel(
@@ -432,7 +505,62 @@ DEVICE_MODELS: dict[str, DeviceModel] = {
             for i in range(4)
         ),
     ),
+    "FRSW": DeviceModel(
+        model="FRSW",
+        category="cloud",
+        backend="unsupported",
+        ram_mb=8,
+        base_image=None,
+        device_type_id=205,
+        icon_file="cloud.svg",
+        default_prefix="FRSW",
+        description="Frame Relay Switch (not supported on Linux)",
+        interfaces=tuple(
+            InterfaceDef(name=f"Serial0/0/{i + 1}", short=f"S0/0/{i + 1}", slot_index=i, port_name="Serial")
+            for i in range(16)
+        ),
+    ),
 }
+
+# Additional template-backed WLAN AP / Agile Distributed RU models matching
+# assets/templates/resource_*.cfg (device_type_id, GE cpu_port/phy_id, radio count).
+_EXTRA_WLAN_SPECS: tuple[tuple[str, int, tuple[int, ...], int, str, str, dict[int, int] | None], ...] = (
+    # (model, dt, ge_cpu_ports, radio_count, base_image, icon_file, phy_overrides)
+    ("AP1010SN", 134, (10,), 1, "WLAN_AP_Base.qcow2", "AP2010.png", None),
+    ("AP2010DN", 12, (0, 10, 11), 1, "WLAN_AP_Base.qcow2", "AP2010.png", None),
+    ("AP2050DN", 325, (0, 10, 11, 12, 13), 2, "WLAN_AP_Base.qcow2", "AP2050.png", None),
+    ("AP3030DN", 110, (0,), 2, "WLAN_AP_Base.qcow2", "AP3030.png", None),
+    ("AP4030TN", 103, (0, 10), 2, "WLAN_AP_Base.qcow2", "AP4030.png", None),
+    ("AP4050DN", 321, (0, 10), 2, "WLAN_AP_Base.qcow2", "AP4050.png", None),
+    ("AP5010SN", 7, (0,), 1, "WLAN_AP_Base.qcow2", "AP5010.png", None),
+    ("AP5030DN", 74, (0, 10), 2, "WLAN_AP_Base.qcow2", "AP5030.png", None),
+    ("AP6510DN", 9, (0,), 2, "WLAN_AP_Base.qcow2", "AP6510.png", None),
+    ("AP6610DN", 8, (0,), 2, "WLAN_AP_Base.qcow2", "AP6610.png", None),
+    ("AP7030DE", 228, (0, 10), 2, "WLAN_AP_Base.qcow2", "AP7030.png", None),
+    ("AP8030DN", 229, (0, 10, 11), 2, "WLAN_AP_Base.qcow2", "AP8030.png", None),
+    ("AP8130DN", 230, (0, 10, 11), 2, "WLAN_AP_Base.qcow2", "AP8130.png", None),
+    ("AP9131DN", 75, (0, 10), 2, "WLAN_AP_Base.qcow2", "AP9131.png", None),
+    ("R230D", 133, (10,), 2, "WLAN_SAP_Base.qcow2", "R250.png", None),
+    ("R250D", 323, (0,), 2, "WLAN_SAP_Base.qcow2", "R250.png", {0: 1}),
+)
+for _m_name, _dt, _ge_ports, _radios, _img, _icon, _phy_ov in _EXTRA_WLAN_SPECS:
+    DEVICE_MODELS[_m_name] = DeviceModel(
+        model=_m_name,
+        category="wlan",
+        backend="qemu_vrp",
+        ram_mb=530,
+        base_image=_img,
+        device_type_id=_dt,
+        icon_file=_icon,
+        default_prefix="R" if _m_name.startswith("R2") else "AP",
+        description=f"Huawei {_m_name} {'Remote Unit' if _m_name.startswith('R2') else 'Access Point'} (QEMU/KVM)",
+        interfaces=_ap_interfaces(
+            _ge_ports,
+            phy_overrides=_phy_ov,
+            radio_count=_radios,
+            radio_panel_ports=(0, 1) if _m_name == "R250D" else None,
+        ),
+    )
 
 MODEL_ALIASES: dict[str, str] = {
     "AR": "AR1220",
@@ -442,13 +570,35 @@ MODEL_ALIASES: dict[str, str] = {
     "S5700-52C-SI": "S5700",
     "AC6005-8": "AC6005",
     "AC6605-26": "AC6605",
+    "AD9430": "AD9430DN",
+    "AP1010": "AP1010SN",
+    "AP2010": "AP2010DN",
+    "AP2030": "AP2030DN",
+    "AP2050": "AP2050DN",
+    "AP3030": "AP3030DN",
+    "AP4030": "AP4030TN",
+    "AP4050": "AP4050DN",
+    "AP4050DN_E": "AP4050DN",
+    "AP4050DN-E": "AP4050DN",
+    "AP5010": "AP5010SN",
+    "AP5030": "AP5030DN",
     "AP6010DN": "AP2030DN",
-    "AP5030DN": "AP2030DN",
-    "AP4050DN": "AP2030DN",
-    "AP7050DE": "AP6050DN",
+    "AP6050": "AP6050DN",
+    "AP6510": "AP6510DN",
+    "AP6510DN_AGN_US": "AP6510DN",
+    "AP6610": "AP6610DN",
+    "AP6610DN_AGN_US": "AP6610DN",
+    "AP7030": "AP7030DE",
+    "AP7050": "AP7050DE",
+    "AP8030": "AP8030DN",
+    "AP8130": "AP8130DN",
+    "AP9131": "AP9131DN",
+    "R230": "R230D",
+    "R250": "R250D",
     "Router": "AR1220",
     "Switch": "S5700",
     "Laptop": "PC",
+    "Client": "PC",
     "STA": "PC",
     "MCS": "Server",
 }
@@ -462,6 +612,15 @@ def resolve_model(name: str) -> DeviceModel:
     for m_name, m_def in DEVICE_MODELS.items():
         if m_name.upper() == upper:
             return m_def
+    for prefix, target in (
+        ("AR201", "AR201"),
+        ("AR2220", "AR2220"),
+        ("AR2240", "AR2240"),
+        ("AR3260", "AR3260"),
+        ("AR1220", "AR1220"),
+    ):
+        if upper.startswith(prefix):
+            return DEVICE_MODELS[target]
     if upper.startswith("AR"):
         return DEVICE_MODELS["AR1220"]
     if upper.startswith("S37"):
@@ -476,6 +635,10 @@ def resolve_model(name: str) -> DeviceModel:
         return DEVICE_MODELS["AD9430DN"]
     if upper.startswith("AP"):
         return DEVICE_MODELS["AP2030DN"]
+    if upper.startswith("R230"):
+        return DEVICE_MODELS["R230D"]
+    if upper.startswith("R250"):
+        return DEVICE_MODELS["R250D"]
     if upper.startswith("USG") or upper.startswith("FW"):
         return DEVICE_MODELS["USG5500"]
     raise ValueError(f"Unknown device model: {name}")

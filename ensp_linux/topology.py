@@ -1,5 +1,6 @@
 import ipaddress
 import json
+import logging
 import re
 import uuid
 import xml.etree.ElementTree as ET
@@ -7,6 +8,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .models import DEVICE_MODELS, DeviceModel, resolve_interface, resolve_model
+
+log = logging.getLogger(__name__)
 
 
 def _update_win_ensp_host_settings(
@@ -29,17 +32,11 @@ def _update_win_ensp_host_settings(
     mac_dash = (mac or "00:e0:fc:00:00:01").replace(":", "-").upper()
     dhcp_flag = "1" if str(settings.get("ip_mode", "static") or "static").lower() == "dhcp" else "0"
 
-    if raw_settings and ("-simpc_" in raw_settings or "-ipaddr" in raw_settings):
-        if model_name == "Server":
-            srv_mask = mask if ip != "0.0.0.0" else "255.255.255.0"
-            updates = {
-                "eth": mac_dash,
-                "ipaddr": ip,
-                "ipmask": srv_mask,
-                "gateway": gw,
-                "ipv4dns": dns1,
-            }
-        else:
+    if raw_settings and ("-simpc_" in raw_settings or "-ipaddr" in raw_settings or "-simsta_" in raw_settings):
+        ipv6 = str(settings.get("ipv6", "") or "")
+        ipv6_pfx = str(int(settings.get("ipv6_prefix", 64) or 64))
+        ipv6_gw = str(settings.get("ipv6_gateway", "") or "")
+        if "-simpc_" in raw_settings:
             updates = {
                 "simpc_ip": ip,
                 "simpc_mask": mask,
@@ -49,6 +46,30 @@ def _update_win_ensp_host_settings(
                 "simpc_dns2": dns2,
                 "simpc_dhcp_state": dhcp_flag,
             }
+            if "ipv6" in settings:
+                updates["simpc_ipv6"] = ipv6 or "::"
+                updates["simpc_prefix"] = ipv6_pfx if ipv6 else "128"
+                updates["simpc_gatewayv6"] = ipv6_gw or "::"
+        elif "-simsta_" in raw_settings:
+            updates = {
+                "simsta_ip": ip,
+                "simsta_mask": mask,
+                "simsta_gateway": gw,
+                "simsta_mac": mac_dash,
+            }
+        else:
+            srv_mask = mask if ip != "0.0.0.0" else "255.255.255.0"
+            updates = {
+                "eth": mac_dash,
+                "ipaddr": ip,
+                "ipmask": srv_mask,
+                "gateway": gw,
+                "ipv4dns": dns1,
+            }
+            if ipv6:
+                updates["ipv6addr"] = ipv6
+                updates["prefixlen"] = ipv6_pfx
+                updates["ipv6gateway"] = ipv6_gw or "::"
         out = raw_settings
         for key, val in updates.items():
             pat = re.compile(rf"(-{re.escape(key)}\s+)([^\s]+)")
@@ -76,17 +97,23 @@ def _format_win_ensp_host_settings(model_name: str, mac: str, settings: dict) ->
     mac_dash = (mac or "00:e0:fc:00:00:01").replace(":", "-").upper()
     if model_name == "Server":
         srv_mask = mask if ip != "0.0.0.0" else "255.255.255.0"
+        v6 = str(settings.get("ipv6", "") or "2000::2")
+        v6p = str(int(settings.get("ipv6_prefix", 64) or 64))
+        v6gw = str(settings.get("ipv6_gateway", "") or "2000::1")
         return (
             f"-domain 0 -eth {mac_dash} -ipaddr {ip} -ipmask {srv_mask} -gateway {gw} "
-            f"-ipv6addr 2000::2 -ipv6gateway 2000::1 -prefixlen 64 "
+            f"-ipv6addr {v6} -ipv6gateway {v6gw} -prefixlen {v6p} "
             f"-ipv4dns {dns1} -ipv6dns 3000::1 -dnslist NULL"
         )
     dhcp_flag = 1 if str(settings.get("ip_mode", "static") or "static").lower() == "dhcp" else 0
+    v6 = str(settings.get("ipv6", "") or "")
+    v6p = str(int(settings.get("ipv6_prefix", 64) or 64)) if v6 else "128"
+    v6gw = str(settings.get("ipv6_gateway", "") or "::")
     return (
         f" -simpc_ip {ip}  -simpc_mask {mask}  -simpc_gateway {gw}  -simpc_mac {mac_dash}  "
         f"-simpc_mc_dstip 0.0.0.0  -simpc_mc_dstmac 00-00-00-00-00-00  "
-        f"-simpc_dns1 {dns1}  -simpc_dns2 {dns2}  -simpc_ipv6 ::  -simpc_prefix 128  "
-        f"-simpc_gatewayv6 ::  -simpc_dhcp_state {dhcp_flag}  -simpc_dhcpv6_state 0  "
+        f"-simpc_dns1 {dns1}  -simpc_dns2 {dns2}  -simpc_ipv6 {v6 or '::'}  -simpc_prefix {v6p}  "
+        f"-simpc_gatewayv6 {v6gw}  -simpc_dhcp_state {dhcp_flag}  -simpc_dhcpv6_state 0  "
         f"-simpc_dns_auto_state 0  -simpc_igmp_version 1  -simpc_group_ip_start 0.0.0.0  "
         f"-simpc_src_ip_start 0.0.0.0  -simpc_group_num 0  -simpc_group_step 0  "
         f"-simpc_src_num 0  -simpc_src_step 0  -simpc_type MODE_IS_INCLUDE "
@@ -104,6 +131,11 @@ def _parse_win_ensp_host_settings(raw: str) -> dict:
         mask = pairs.get("simpc_mask", "")
         gw = pairs.get("simpc_gateway", "")
         dns_vals = [d for d in (pairs.get("simpc_dns1", ""), pairs.get("simpc_dns2", "")) if d and d != "0.0.0.0"]
+    elif "simsta_ip" in pairs:
+        ip = pairs.get("simsta_ip", "")
+        mask = pairs.get("simsta_mask", "")
+        gw = pairs.get("simsta_gateway", "")
+        dns_vals = []
     elif "ipaddr" in pairs:
         ip = pairs.get("ipaddr", "")
         mask = pairs.get("ipmask", "")
@@ -125,6 +157,26 @@ def _parse_win_ensp_host_settings(raw: str) -> dict:
         out["gateway"] = gw
     if dns_vals:
         out["dns"] = ", ".join(dns_vals)
+    # Parse IPv6 fields for PC (-simpc_ipv6) and Server/Client (-ipv6addr)
+    v6_raw = pairs.get("simpc_ipv6", "") or pairs.get("ipv6addr", "")
+    v6_pfx_raw = pairs.get("simpc_prefix", "") or pairs.get("prefixlen", "")
+    v6_gw_raw = pairs.get("simpc_gatewayv6", "") or pairs.get("ipv6gateway", "")
+    if v6_raw and v6_raw not in ("::", "0::0"):
+        try:
+            v6_addr = str(ipaddress.IPv6Address(v6_raw))
+            pfx = int(v6_pfx_raw) if v6_pfx_raw else 64
+            if not (0 <= pfx <= 128):
+                pfx = 64
+            # Ignore eNSP's placeholder default 2000::2/64 on Server unless explicitly customized
+            out["ipv6"] = v6_addr
+            out["ipv6_prefix"] = pfx
+        except ValueError:
+            pass
+    if v6_gw_raw and v6_gw_raw not in ("::", "0::0"):
+        try:
+            out["ipv6_gateway"] = str(ipaddress.IPv6Address(v6_gw_raw))
+        except ValueError:
+            pass
     return out
 
 
@@ -367,6 +419,7 @@ class Topology:
                 m_def = resolve_model(raw_model)
                 model_name = m_def.model
             except ValueError:
+                log.warning("Unknown model '%s' for node '%s' in %s; falling back to AR1220", raw_model, name, p.name)
                 model_name = "AR1220"
                 m_def = DEVICE_MODELS[model_name]
 
@@ -639,15 +692,47 @@ class Topology:
                 main_ge = sum(1 for i in m.interfaces if i.name.startswith("GE0/0/"))
                 other_ge = sum(1 for i in m.interfaces if i.name.startswith("GE") and not i.name.startswith("GE0/0/"))
                 eth_cnt = sum(1 for i in m.interfaces if i.name.startswith("Ethernet"))
+                ser_cnt = sum(1 for i in m.interfaces if i.name.startswith("Serial"))
                 slot_el = ET.SubElement(dev_el, "slot", number="slot17", isMainBoard="1")
-                if main_ge:
-                    ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="GE", count=str(main_ge))
-                if eth_cnt:
-                    ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="Ethernet", count=str(eth_cnt))
+                if m.model == "S3700":
+                    if eth_cnt:
+                        ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="Ethernet", count=str(eth_cnt))
+                    if main_ge:
+                        ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="GE", count=str(main_ge))
+                else:
+                    if main_ge:
+                        ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="GE", count=str(main_ge))
+                    if eth_cnt:
+                        ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="Ethernet", count=str(eth_cnt))
                 if other_ge:
                     ET.SubElement(slot_el, "interface", sztype="Ethernet", interfacename="GE", count=str(other_ge))
+                if ser_cnt:
+                    ET.SubElement(slot_el, "interface", sztype="Serial", interfacename="Serial", count=str(ser_cnt))
                 for slot_idx, card_type in m.slot_info:
                     ET.SubElement(dev_el, "slot", isMainBoard="0", id=str(slot_idx), type=str(card_type))
+
+        def _export_slot_index(node: NodeConfig, iface_name: str) -> int:
+            m_def = node.model_def()
+            if m_def.category == "router" and node.raw_slots:
+                slot_names: list[str] = []
+                type_counts: dict[str, int] = {}
+                for sl in node.raw_slots:
+                    for if_attr in sl.get("interfaces", []):
+                        iname = if_attr.get("interfacename", "Ethernet")
+                        cnt = int(if_attr.get("count", "0"))
+                        base_idx = type_counts.get(iname, 0)
+                        for k in range(cnt):
+                            slot_names.append(f"{iname}0/0/{base_idx + k}")
+                        type_counts[iname] = base_idx + cnt
+                needle = iface_name.lower()
+                for si, sname in enumerate(slot_names):
+                    if sname.lower() == needle:
+                        return si
+                if needle == "ethernet0/0/8":
+                    for si, sname in enumerate(slot_names):
+                        if sname.lower() == "ge0/0/0":
+                            return si
+            return next((i for i, iface in enumerate(m_def.interfaces) if iface.name == iface_name), 0)
 
         node_map = {n.id: n for n in self.nodes}
         lines_el = ET.SubElement(root, "lines")
@@ -656,8 +741,8 @@ class Topology:
             nb = node_map.get(l.b_node)
             if not na or not nb:
                 continue
-            src_idx = next((i for i, iface in enumerate(na.model_def().interfaces) if iface.name == l.a_if), 0)
-            dst_idx = next((i for i, iface in enumerate(nb.model_def().interfaces) if iface.name == l.b_if), 0)
+            src_idx = _export_slot_index(na, l.a_if)
+            dst_idx = _export_slot_index(nb, l.b_if)
             line_el = ET.SubElement(lines_el, "line", srcDeviceID=na.id, destDeviceID=nb.id)
             pair_attrs = {
                 "lineName": l.line_type,

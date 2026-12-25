@@ -31,7 +31,7 @@ from .vm import LabManager
 PALETTE_GROUPS = [
     ("routers", ["AR1220", "AR2220", "AR2240", "AR3260"]),
     ("switches", ["S3700", "S5700"]),
-    ("wlan", ["AC6005", "AC6605", "AP2030DN", "AP6050DN", "AD9430DN"]),
+    ("wlan", ["AC6005", "AC6605", "AP2030DN", "AP6050DN", "AP7050DE", "AD9430DN"]),
     ("security", ["USG5500"]),
     ("hosts", ["PC", "Server", "Hub", "Cloud"]),
 ]
@@ -212,7 +212,7 @@ class HostConfigDialog(Gtk.Window):
             title=parent._tr("host_cfg_title").format(name=node.name, model=node.model),
             application=parent.get_application(),
         )
-        self.set_default_size(520, 440)
+        self.set_default_size(520, 540)
         self.connect("close-request", self._on_close)
 
         key_ctrl = Gtk.EventControllerKey.new()
@@ -305,7 +305,10 @@ class HostConfigDialog(Gtk.Window):
         self.entry_mask = _row(3, "subnet_mask", cfg["mask"] or "255.255.255.0", "255.255.255.0")
         self.entry_gw = _row(4, "default_gateway", cfg["gateway"], "192.168.1.1")
         self.entry_dns = _row(5, "dns_server", cfg.get("dns", ""), "8.8.8.8")
-        self.entry_mac = _row(6, "mac_address", cfg["mac"], "00:e0:fc:aa:00:01")
+        self.entry_ipv6 = _row(6, "ipv6_address", cfg.get("ipv6", ""), "2001:db8::10")
+        self.entry_ipv6_pfx = _row(7, "ipv6_prefix", str(cfg.get("ipv6_prefix", 64) or 64), "64")
+        self.entry_ipv6_gw = _row(8, "ipv6_gateway", cfg.get("ipv6_gateway", ""), "2001:db8::1")
+        self.entry_mac = _row(9, "mac_address", cfg["mac"], "00:e0:fc:aa:00:01")
         basic_box.append(grid)
 
         self.lbl_dhcp_info = Gtk.Label(xalign=0.0)
@@ -536,6 +539,9 @@ class HostConfigDialog(Gtk.Window):
         self.entry_ip.set_text("")
         self.entry_gw.set_text("")
         self.entry_dns.set_text("")
+        self.entry_ipv6.set_text("")
+        self.entry_ipv6_pfx.set_text("64")
+        self.entry_ipv6_gw.set_text("")
         self.feedback_label.set_text("")
 
     def _run_dhcp_action(self, action: str, *, to_console: bool = False) -> None:
@@ -619,6 +625,9 @@ class HostConfigDialog(Gtk.Window):
                 mac=self.entry_mac.get_text(),
                 ip_mode=mode,
                 dns=self.entry_dns.get_text(),
+                ipv6=self.entry_ipv6.get_text(),
+                ipv6_prefix=self.entry_ipv6_pfx.get_text(),
+                ipv6_gateway=self.entry_ipv6_gw.get_text(),
             )
         except Exception as exc:
             self._set_feedback(str(exc), is_error=True)
@@ -629,6 +638,9 @@ class HostConfigDialog(Gtk.Window):
         self.entry_mask.set_text(cfg["mask"] or "255.255.255.0")
         self.entry_gw.set_text(cfg["gateway"])
         self.entry_dns.set_text(cfg.get("dns", ""))
+        self.entry_ipv6.set_text(cfg.get("ipv6", ""))
+        self.entry_ipv6_pfx.set_text(str(cfg.get("ipv6_prefix", 64) or 64))
+        self.entry_ipv6_gw.set_text(cfg.get("ipv6_gateway", ""))
         self.entry_mac.set_text(cfg["mac"])
         self._refresh_dhcp_info(cfg)
 
@@ -2364,5 +2376,22 @@ class EnspApp(Gtk.Application):
 
 
 def launch_gui(initial_file: str | None = None) -> int:
+    import signal
+
     app = EnspApp(initial_file=initial_file)
+
+    def _on_term() -> bool:
+        if app.win is not None:
+            app.win._dirty = False
+            app.win._close_all_consoles()
+            app.win._close_all_config_dialogs()
+            app.win.manager.stop_all()
+        app.quit()
+        return GLib.SOURCE_REMOVE
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, _on_term)
+        except Exception:
+            pass
     return int(app.run([]))

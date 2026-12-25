@@ -69,7 +69,7 @@ def _build_resource_cfg(
         host_rx = ep.udp_rx_port
         lines.append(
             f"interface[{idx}] = socket[local:{guest_ip}:{guest_udp} dest:{host_ip}:{host_rx} "
-            f"role:client protocol:udp][port_phy card_id:0 panel_port:0 port_name:{iface.port_name} "
+            f"role:client protocol:udp][port_phy card_id:0 panel_port:{iface.panel_port} port_name:{iface.port_name} "
             f"cpu_port:{iface.cpu_port} encap_flag:{iface.encap_flag} engine_type:{iface.engine_type} "
             f"port_type:{iface.port_type} mod_id:{iface.mod_id} port_id:{iface.port_id} phy_id:{iface.phy_id}]"
         )

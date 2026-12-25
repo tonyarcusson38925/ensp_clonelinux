@@ -105,6 +105,7 @@ class LabManager:
             )
 
         if m.backend in ("native_pc", "native_server"):
+            raw_recs = node.settings.get("dns_records")
             return NativeHost(
                 node_id=node.id,
                 node_name=node.name,
@@ -118,6 +119,10 @@ class LabManager:
                 gateway=str(node.settings.get("gateway", "") or ""),
                 ip_mode=str(node.settings.get("ip_mode", "static") or "static"),
                 dns=str(node.settings.get("dns", "") or ""),
+                ipv6_addr=str(node.settings.get("ipv6", "") or ""),
+                ipv6_prefix=int(node.settings.get("ipv6_prefix", 64) or 64),
+                ipv6_gateway=str(node.settings.get("ipv6_gateway", "") or ""),
+                dns_records=raw_recs if isinstance(raw_recs, dict) else None,
                 on_state=cb,
             )
 
@@ -132,14 +137,19 @@ class LabManager:
             )
 
         if m.backend == "native_cloud":
+            udp_b = node.settings.get("udp_bindings")
             return NativeHubBridge(
                 node_id=node.id,
                 node_name=node.name,
                 model=m,
                 fabric=self.fabric,
                 learn_mac=True,
+                udp_bindings=udp_b if isinstance(udp_b, dict) else None,
                 on_state=cb,
             )
+
+        if m.backend == "unsupported":
+            raise NotImplementedError(f"Model {m.model} ({m.description}) is not supported on Linux yet.")
 
         raise ValueError(f"Unsupported backend: {m.backend}")
 
@@ -206,6 +216,10 @@ class LabManager:
                     "prefix": cfg["prefix"],
                     "gateway": cfg["gateway"],
                     "dns": cfg["dns"],
+                    "ipv6": cfg["ipv6"],
+                    "ipv6_prefix": cfg["ipv6_prefix"],
+                    "ipv6_gateway": cfg["ipv6_gateway"],
+                    "dns_records": cfg["dns_records"],
                 }
 
     def export_device_configs(
@@ -304,6 +318,10 @@ class LabManager:
         prefix = int(node.settings.get("prefix", 24) or 24)
         gateway = str(node.settings.get("gateway", "") or "")
         dns = str(node.settings.get("dns", "") or "")
+        ipv6 = str(node.settings.get("ipv6", "") or "")
+        ipv6_prefix = int(node.settings.get("ipv6_prefix", 64) or 64)
+        ipv6_gateway = str(node.settings.get("ipv6_gateway", "") or "")
+        dns_records = dict(node.settings.get("dns_records") or {}) if isinstance(node.settings.get("dns_records"), dict) else {}
         cfg_file = self.lab_dir / "nodes" / node.id / "host.json"
         if cfg_file.exists():
             try:
@@ -314,6 +332,11 @@ class LabManager:
                 prefix = int(d.get("prefix", prefix) or 24)
                 gateway = str(d.get("gateway", gateway) or "")
                 dns = str(d.get("dns", dns) or "")
+                ipv6 = str(d.get("ipv6", ipv6) or "")
+                ipv6_prefix = int(d.get("ipv6_prefix", ipv6_prefix) or 64)
+                ipv6_gateway = str(d.get("ipv6_gateway", ipv6_gateway) or "")
+                if isinstance(d.get("dns_records"), dict):
+                    dns_records = {str(k): str(v) for k, v in d["dns_records"].items()}
             except Exception:
                 pass
         return {
@@ -324,6 +347,10 @@ class LabManager:
             "mask": prefix_to_mask(prefix) if ip else "",
             "gateway": gateway,
             "dns": dns,
+            "ipv6": ipv6,
+            "ipv6_prefix": ipv6_prefix,
+            "ipv6_gateway": ipv6_gateway,
+            "dns_records": dns_records,
             "dhcp_server": "",
             "dhcp_lease": 0,
             "dhcp_status": "",
@@ -341,6 +368,9 @@ class LabManager:
         mac: str | None = None,
         ip_mode: str = "static",
         dns: str = "",
+        ipv6: str | None = None,
+        ipv6_prefix: int | str = 64,
+        ipv6_gateway: str | None = None,
     ) -> dict:
         node = self.topo.resolve_node(node_ref)
         if node.model_def().backend not in ("native_pc", "native_server"):
@@ -393,9 +423,23 @@ class LabManager:
                     "gateway": gw_val,
                     "dns": dns_val,
                 }
+                v6_val = str(node.settings.get("ipv6", "") or "")
+                v6_pfx_val = int(node.settings.get("ipv6_prefix", 64) or 64)
+                v6_gw_val = str(node.settings.get("ipv6_gateway", "") or "")
+                dns_recs = dict(node.settings.get("dns_records") or {}) if isinstance(node.settings.get("dns_records"), dict) else {}
                 (wdir / "host.json").write_text(
                     json.dumps(
-                        {"ip_mode": "dhcp", "ip": ip_val, "prefix": prefix_val, "gateway": gw_val, "dns": dns_val},
+                        {
+                            "ip_mode": "dhcp",
+                            "ip": ip_val,
+                            "prefix": prefix_val,
+                            "gateway": gw_val,
+                            "dns": dns_val,
+                            "ipv6": v6_val,
+                            "ipv6_prefix": v6_pfx_val,
+                            "ipv6_gateway": v6_gw_val,
+                            "dns_records": dns_recs,
+                        },
                         indent=2,
                     ),
                     encoding="utf-8",
@@ -410,6 +454,10 @@ class LabManager:
                 "mask": prefix_to_mask(prefix_val) if ip_val else "",
                 "gateway": gw_val,
                 "dns": dns_val,
+                "ipv6": v6_val,
+                "ipv6_prefix": v6_pfx_val,
+                "ipv6_gateway": v6_gw_val,
+                "dns_records": dns_recs,
                 "dhcp_server": srv_val,
                 "dhcp_lease": lease_val,
                 "dhcp_status": st_val,
@@ -438,6 +486,21 @@ class LabManager:
                 else ""
             )
 
+        v6_val = str(node.settings.get("ipv6", "") or "") if ipv6 is None else ipv6.strip()
+        v6_gw_val = str(node.settings.get("ipv6_gateway", "") or "") if ipv6_gateway is None else ipv6_gateway.strip()
+        v6_pfx_val = int(node.settings.get("ipv6_prefix", 64) or 64)
+        if ipv6 is not None:
+            if not v6_val:
+                if v6_gw_val:
+                    raise ValueError("IPv6 gateway requires an IPv6 address")
+                v6_pfx_val = 64
+                v6_gw_val = ""
+            else:
+                v6_if = ipaddress.IPv6Interface(v6_val if "/" in v6_val else f"{v6_val}/{str(ipv6_prefix).strip() or '64'}")
+                v6_val = str(v6_if.ip)
+                v6_pfx_val = v6_if.network.prefixlen
+                v6_gw_val = str(ipaddress.IPv6Address(v6_gw_val)) if v6_gw_val else ""
+
         node.name = new_name
         node.mac = new_mac
         node.settings = {
@@ -447,11 +510,25 @@ class LabManager:
             "prefix": prefix_val,
             "gateway": gw_val,
             "dns": dns_val,
+            "ipv6": v6_val,
+            "ipv6_prefix": v6_pfx_val,
+            "ipv6_gateway": v6_gw_val,
         }
 
+        dns_recs = dict(node.settings.get("dns_records") or {}) if isinstance(node.settings.get("dns_records"), dict) else {}
         (wdir / "host.json").write_text(
             json.dumps(
-                {"ip_mode": "static", "ip": ip_val, "prefix": prefix_val, "gateway": gw_val, "dns": dns_val},
+                {
+                    "ip_mode": "static",
+                    "ip": ip_val,
+                    "prefix": prefix_val,
+                    "gateway": gw_val,
+                    "dns": dns_val,
+                    "ipv6": v6_val,
+                    "ipv6_prefix": v6_pfx_val,
+                    "ipv6_gateway": v6_gw_val,
+                    "dns_records": dns_recs,
+                },
                 indent=2,
             ),
             encoding="utf-8",
@@ -466,6 +543,11 @@ class LabManager:
                     r.configure_ip(ip_val, str(prefix_val), gw_val, dns_val)
                 else:
                     r.clear_ip()
+                if ipv6 is not None:
+                    if v6_val:
+                        r.configure_ipv6(v6_val, v6_pfx_val, v6_gw_val)
+                    else:
+                        r.clear_ipv6()
             if r is not None:
                 self._write_runtime_state()
 
@@ -477,6 +559,10 @@ class LabManager:
             "mask": prefix_to_mask(prefix_val) if ip_val else "",
             "gateway": gw_val,
             "dns": dns_val,
+            "ipv6": v6_val,
+            "ipv6_prefix": v6_pfx_val,
+            "ipv6_gateway": v6_gw_val,
+            "dns_records": dns_recs,
             "dhcp_server": "",
             "dhcp_lease": 0,
             "dhcp_status": "",

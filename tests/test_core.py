@@ -53,12 +53,59 @@ class TestModelsAndTopology(unittest.TestCase):
         self.assertEqual(resolve_model("AC6005").device_type_id, 33)
         self.assertEqual(resolve_model("AC6605").device_type_id, 22)
         self.assertEqual(resolve_model("AP2030DN").device_type_id, 111)
+        self.assertEqual(len(resolve_model("AP2030DN").interfaces), 7)
+        self.assertEqual(resolve_model("AP6050").model, "AP6050DN")
         self.assertEqual(resolve_model("AP6050DN").device_type_id, 258)
+        self.assertEqual(len(resolve_model("AP6050DN").interfaces), 4)
+        self.assertEqual(resolve_model("AP7050").model, "AP7050DE")
+        self.assertEqual(resolve_model("AP7050DE").device_type_id, 261)
+        self.assertEqual(len(resolve_model("AP7050DE").interfaces), 4)
         self.assertEqual(resolve_model("AD9430DN").device_type_id, 245)
+        self.assertEqual(len(resolve_model("AD9430DN").interfaces), 28)
+        self.assertEqual(resolve_model("FRSW").backend, "unsupported")
+        self.assertEqual(len(resolve_model("FRSW").interfaces), 16)
+
+        # Prefix matching keeps real AR device_type_id
+        self.assertEqual(resolve_model("AR2220-S").device_type_id, 3)
+        self.assertEqual(resolve_model("AR2240C").device_type_id, 4)
+        self.assertEqual(resolve_model("AR3260-X").device_type_id, 5)
+        self.assertEqual(resolve_model("AR201-S").device_type_id, 33)
+
+        # Verify 100% parity against ALL 22 official WLAN resource_*.cfg templates
+        import re
+        from ensp_linux.config import ASSETS_DIR
+        tpl_dir = ASSETS_DIR / "templates"
+        if tpl_dir.is_dir():
+            tpls = sorted(tpl_dir.glob("resource_*.cfg"))
+            self.assertGreaterEqual(len(tpls), 22)
+            for p in tpls:
+                stem = p.stem.replace("resource_", "")
+                alias = stem.replace("ac_", "AC").replace("_AGN_US", "").replace("_E", "")
+                mdef = resolve_model(alias)
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                dt = int(re.search(r"device_type\s*=\s*(\d+)", txt).group(1))
+                rows = re.findall(r"interface\[(\d+)\]\s*=\s*socket\[[^\]]+\]\[port_phy ([^\]]+)\]", txt)
+                self.assertEqual(mdef.device_type_id, dt, f"dt mismatch for {p.name} ({mdef.model})")
+                self.assertEqual(len(mdef.interfaces), len(rows), f"if count mismatch for {p.name} ({mdef.model})")
+                for idx_s, body in rows:
+                    kv = dict(re.findall(r"(\w+):(\S+)", body))
+                    mi = mdef.interfaces[int(idx_s)]
+                    for k in ("panel_port", "port_name", "cpu_port", "encap_flag", "engine_type", "port_type", "mod_id", "port_id", "phy_id"):
+                        self.assertEqual(str(getattr(mi, k)), kv[k], f"{p.name} if[{idx_s}].{k}")
 
         sw = resolve_model("S5700-28C-HI")
         self.assertEqual(sw.model, "S5700")
         self.assertEqual(resolve_interface(sw, "g0/0/24").name, "GE0/0/24")
+
+        s37 = resolve_model("S3700-26C-HI")
+        self.assertEqual(s37.model, "S3700")
+        self.assertEqual(len(s37.interfaces), 24)
+        self.assertEqual([i.name for i in s37.interfaces[:22]], [f"Ethernet0/0/{i + 1}" for i in range(22)])
+        self.assertEqual([i.name for i in s37.interfaces[22:]], ["GE0/0/1", "GE0/0/2"])
+        self.assertEqual(s37.interfaces[22].slot_index, 22)
+        self.assertEqual(s37.interfaces[23].slot_index, 23)
+
+        self.assertEqual(resolve_model("Client").model, "PC")
 
     def test_topology_crud_and_roundtrip(self) -> None:
         topo = Topology(name="unit_lab")
@@ -551,6 +598,242 @@ class TestNativeHostsAndFabric(unittest.TestCase):
                 pc2.stop()
                 fabric.stop()
 
+    def test_s3700_and_client_topo_roundtrip(self) -> None:
+        raw_xml = (
+            '<?xml version="1.0" encoding="UNICODE" ?>\r\n'
+            '<topo version="1.3.00.100"><devices>'
+            '<dev id="11111111-1111-1111-1111-111111111111" name="LSW3" model="S3700" cx="10" cy="10">'
+            '<slot number="slot17" isMainBoard="1">'
+            '<interface sztype="Ethernet" interfacename="Ethernet" count="22" />'
+            '<interface sztype="Ethernet" interfacename="GE" count="2" />'
+            '</slot></dev>'
+            '<dev id="22222222-2222-2222-2222-222222222222" name="LSW1" model="S5700" cx="100" cy="10">'
+            '<slot number="slot17" isMainBoard="1">'
+            '<interface sztype="Ethernet" interfacename="GE" count="24" />'
+            '</slot></dev>'
+            '<dev id="33333333-3333-3333-3333-333333333333" name="Client1" model="Client" cx="200" cy="10" '
+            'settings="-domain 0 -eth 54-89-98-8A-6C-E6 -ipaddr 192.168.10.101 -ipmask 255.255.255.0 -gateway 192.168.10.1">'
+            '<slot number="slot17" isMainBoard="1">'
+            '<interface sztype="Ethernet" interfacename="Ethernet" count="1" />'
+            '</slot></dev>'
+            '</devices><lines>'
+            '<line srcDeviceID="22222222-2222-2222-2222-222222222222" destDeviceID="11111111-1111-1111-1111-111111111111">'
+            '<interfacePair lineName="Copper" srcIndex="0" tarIndex="22" /></line>'
+            '<line srcDeviceID="11111111-1111-1111-1111-111111111111" destDeviceID="33333333-3333-3333-3333-333333333333">'
+            '<interfacePair lineName="Copper" srcIndex="2" tarIndex="0" /></line>'
+            '</lines></topo>\r\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "s37_client.topo"
+            p.write_text(raw_xml, encoding="utf-8")
+            topo = Topology.import_topo(p)
+            client = topo.resolve_node("Client1")
+            self.assertEqual(client.model, "PC")
+            self.assertEqual(client.settings["ip"], "192.168.10.101")
+            self.assertEqual(client.settings["gateway"], "192.168.10.1")
+            by_id = {n.id: n.name for n in topo.nodes}
+            link_pairs = {(by_id[l.a_node], l.a_if, by_id[l.b_node], l.b_if) for l in topo.links}
+            self.assertIn(("LSW1", "GE0/0/1", "LSW3", "GE0/0/1"), link_pairs)
+            self.assertIn(("LSW3", "Ethernet0/0/3", "Client1", "Ethernet0/0/1"), link_pairs)
+
+            # Export preserves -ipaddr format for Client and Ethernet-before-GE for fresh S3700
+            out = Path(tmp) / "out.topo"
+            client.settings["ip"] = "192.168.10.102"
+            topo.add_node("S3700", name="LSW_NEW")
+            topo.export_topo(out)
+            out_txt = out.read_bytes().decode("gb18030")
+            self.assertIn("-ipaddr 192.168.10.102", out_txt)
+            self.assertNotIn("-simpc_ip", out_txt)
+            new_idx = out_txt.find('name="LSW_NEW"')
+            eth_pos = out_txt.find('interfacename="Ethernet" count="22"', new_idx)
+            ge_pos = out_txt.find('interfacename="GE" count="2"', new_idx)
+            self.assertTrue(0 < eth_pos < ge_pos)
+
+            # MCS (-simpc_* on Server backend) and STA (-simsta_*) preserve their exact flag formats
+            t3 = Topology(name="host_formats")
+            mcs = t3.add_node("MCS", name="MCS1")
+            mcs.raw_settings = " -simpc_ip 1.1.1.2  -simpc_mask 255.255.255.0  -simpc_gateway 1.1.1.1 "
+            mcs.settings = {"ip": "1.1.1.9", "prefix": 24, "gateway": "1.1.1.1"}
+            sta = t3.add_node("STA", name="STA1")
+            sta.raw_settings = " -simsta_ip 0.0.0.0  -simsta_mask 0.0.0.0  -simsta_gateway 0.0.0.0  -simsta_mac 54-89-98-9E-7D-8F  -simsta_check 0 "
+            sta.settings = {"ip": "10.0.0.5", "prefix": 24, "gateway": "10.0.0.1"}
+            p3 = Path(tmp) / "host_fmt.topo"
+            t3.export_topo(p3)
+            txt3 = p3.read_bytes().decode("gb18030")
+            self.assertIn("-simpc_ip 1.1.1.9", txt3)
+            self.assertNotIn("-ipaddr", txt3)
+            self.assertIn("-simsta_ip 10.0.0.5", txt3)
+            self.assertIn("-simsta_check 0", txt3)
+            imp3 = Topology.import_topo(p3)
+            self.assertEqual(imp3.resolve_node("STA1").settings["ip"], "10.0.0.5")
+            self.assertEqual(imp3.resolve_node("STA1").settings["gateway"], "10.0.0.1")
+
+            # Custom router raw_slots ordering (Ethernet before GE, like Campus_Network.topo) round-trips without swapping
+            t4 = Topology(name="ar_slot_order")
+            ar = t4.add_node("AR1220", name="AR0")
+            ar.raw_slots = [{
+                "attrib": {"number": "slot17", "isMainBoard": "1"},
+                "interfaces": [
+                    {"sztype": "Ethernet", "interfacename": "Ethernet", "count": "2"},
+                    {"sztype": "Ethernet", "interfacename": "GE", "count": "4"},
+                ],
+            }]
+            ar_b = t4.add_node("AR1220", name="AR1")
+            ar_b.raw_slots = ar.raw_slots
+            t4.add_link("AR0", "Ethernet0/0/1", "AR1", "GE0/0/1")
+            p4 = Path(tmp) / "ar_slot.topo"
+            t4.export_topo(p4)
+            imp4 = Topology.import_topo(p4)
+            self.assertEqual(imp4.links[0].a_if, "Ethernet0/0/1")
+            self.assertEqual(imp4.links[0].b_if, "GE0/0/1")
+
+    def test_native_server_http_get_and_closed_port(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fabric = NetFabric()
+            fabric.start()
+            client = NativeHost("cli1", "Client1", resolve_model("PC"), Path(tmp) / "cli1", fabric, mac="00:e0:fc:bb:00:01")
+            srv = NativeHost("srv1", "Server1", resolve_model("Server"), Path(tmp) / "srv1", fabric, mac="00:e0:fc:bb:00:02")
+            try:
+                client.start()
+                srv.start()
+                fabric.connect("cli1", "Ethernet0/0/1", "srv1", "Ethernet0/0/1")
+                client.configure_ip("10.50.0.2", "24")
+                srv.configure_ip("10.50.0.100", "24")
+
+                # Server has HTTP server enabled on port 80 by default
+                self.assertIn("running (port=80)", srv.exec_line("http server status"))
+                resp = client.exec_line("curl http://10.50.0.100/hello")
+                self.assertIn("HTTP/1.1 200 OK", resp)
+                self.assertIn("Server1", resp)
+                self.assertIn("10.50.0.100:80", resp)
+                self.assertIn("Path: /hello", resp)
+
+                # Closed port returns RST -> connection refused
+                refused = client.exec_line("http get http://10.50.0.100:8088/")
+                self.assertIn("connection refused", refused)
+
+                # Custom port & stop
+                self.assertIn("8080", srv.exec_line("httpd start 8080"))
+                resp2 = client.exec_line("http get http://10.50.0.100:8080/test")
+                self.assertIn("HTTP/1.1 200 OK", resp2)
+                self.assertIn("Path: /test", resp2)
+                self.assertIn("stopped", srv.exec_line("http server stop"))
+                refused2 = client.exec_line("curl http://10.50.0.100:8080/")
+                self.assertIn("connection refused", refused2)
+            finally:
+                client.stop()
+                srv.stop()
+                fabric.stop()
+
+    def test_native_ipv6_ndp_dns_ftp_and_cloud_udp_tunnel(self) -> None:
+        from ensp_linux.net_fabric import alloc_free_udp_port, release_udp_port
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fabric = NetFabric()
+            fabric.start()
+            pc1 = NativeHost("pc1", "PC1", resolve_model("PC"), Path(tmp) / "pc1", fabric, mac="00:e0:fc:cc:00:01")
+            srv = NativeHost("srv1", "Server1", resolve_model("Server"), Path(tmp) / "srv1", fabric, mac="00:e0:fc:cc:00:02")
+            try:
+                pc1.start()
+                srv.start()
+                fabric.connect("pc1", "Ethernet0/0/1", "srv1", "Ethernet0/0/1")
+
+                # 1) IPv6 + NDP + ICMPv6 ping (including ping auto-dispatch)
+                pc1.exec_line("ipv6 2001:db8:1::10 64 2001:db8:1::1")
+                srv.exec_line("ipv6 2001:db8:1::20 64 2001:db8:1::1")
+                p6_out = pc1.exec_line("ping 2001:db8:1::20")
+                self.assertIn("4 sent, 4 received", p6_out)
+                self.assertIn("2001:db8:1::20", pc1.exec_line("ndp"))
+
+                # 2) DNS server (UDP 53) + nslookup + hostname-based HTTP GET & ping
+                pc1.configure_ip("10.60.0.2", "24", "", "10.60.0.100")
+                srv.configure_ip("10.60.0.100", "24")
+                self.assertIn("DNS record added", srv.exec_line("dns add www.lab.local 10.60.0.100"))
+                self.assertIn("10.60.0.100", pc1.exec_line("nslookup www.lab.local"))
+                self.assertIn("No A record", pc1.exec_line("nslookup missing.lab.local"))
+                http_res = pc1.exec_line("curl http://www.lab.local/dns-ok")
+                self.assertIn("HTTP/1.1 200 OK", http_res)
+                self.assertIn("Path: /dns-ok", http_res)
+                self.assertIn("4 sent, 4 received", pc1.exec_line("ping www.lab.local"))
+
+                # 3) FTP server (TCP 21 + PASV) + client put/ls/get
+                (Path(tmp) / "pc1" / "ftp").mkdir(parents=True, exist_ok=True)
+                sample = b"hello-ensp-ftp-payload-0123456789"
+                (Path(tmp) / "pc1" / "ftp" / "up.txt").write_bytes(sample)
+                put_out = pc1.exec_line("ftp put 10.60.0.100 up.txt remote.txt")
+                self.assertIn("Uploaded", put_out)
+                ls_out = pc1.exec_line("ftp ls 10.60.0.100")
+                self.assertIn("remote.txt", ls_out)
+                get_out = pc1.exec_line("ftp get 10.60.0.100 remote.txt down.txt")
+                self.assertIn("Downloaded", get_out)
+                self.assertEqual((Path(tmp) / "pc1" / "ftp" / "down.txt").read_bytes(), sample)
+            finally:
+                pc1.stop()
+                srv.stop()
+                fabric.stop()
+
+        # 4) Cloud UDP tunnel bridging between two separate NetFabrics
+        with tempfile.TemporaryDirectory() as tmp:
+            p_a = alloc_free_udp_port()
+            p_b = alloc_free_udp_port()
+            fa, fb = NetFabric(), NetFabric()
+            fa.start()
+            fb.start()
+            ha = NativeHost("ha", "HA", resolve_model("PC"), Path(tmp) / "ha", fa, mac="00:e0:fc:dd:00:01")
+            hb = NativeHost("hb", "HB", resolve_model("PC"), Path(tmp) / "hb", fb, mac="00:e0:fc:dd:00:02")
+            ca = NativeHubBridge(
+                "ca", "CA", resolve_model("Cloud"), fa, learn_mac=True,
+                udp_bindings={"Ethernet0/0/2": {"local_port": p_a, "peer_host": "127.0.0.1", "peer_port": p_b}},
+            )
+            cb = NativeHubBridge(
+                "cb", "CB", resolve_model("Cloud"), fb, learn_mac=True,
+                udp_bindings={"Ethernet0/0/2": {"local_port": p_b, "peer_host": "127.0.0.1", "peer_port": p_a}},
+            )
+            try:
+                ha.start()
+                hb.start()
+                ca.start()
+                cb.start()
+                fa.connect("ha", "Ethernet0/0/1", "ca", "Ethernet0/0/1")
+                fb.connect("hb", "Ethernet0/0/1", "cb", "Ethernet0/0/1")
+                ha.configure_ip("10.70.0.1", "24")
+                hb.configure_ip("10.70.0.2", "24")
+                self.assertIn("4 sent, 4 received", ha.exec_line("ping 10.70.0.2"))
+            finally:
+                ca.stop()
+                cb.stop()
+                ha.stop()
+                hb.stop()
+                fa.stop()
+                fb.stop()
+                release_udp_port(p_a)
+                release_udp_port(p_b)
+
+    def test_ipv6_topo_roundtrip(self) -> None:
+        raw_xml = (
+            '<?xml version="1.0" encoding="UNICODE" ?>\r\n'
+            '<topo version="1.3.00.100"><devices>'
+            '<dev id="11111111-1111-1111-1111-111111111111" name="PC1" model="PC" cx="10" cy="10" '
+            'settings=" -simpc_ip 0.0.0.0  -simpc_mask 0.0.0.0  -simpc_gateway 0.0.0.0  '
+            '-simpc_ipv6 2003::2  -simpc_prefix 64  -simpc_gatewayv6 2003::1  -simpc_dhcp_state 0 ">'
+            '<slot number="slot17" isMainBoard="1"><interface sztype="Ethernet" interfacename="Ethernet" count="1" /></slot></dev>'
+            '</devices><lines /></topo>\r\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "v6.topo"
+            p.write_text(raw_xml, encoding="utf-8")
+            t = Topology.import_topo(p)
+            pc = t.resolve_node("PC1")
+            self.assertEqual(pc.settings["ipv6"], "2003::2")
+            self.assertEqual(pc.settings["ipv6_prefix"], 64)
+            self.assertEqual(pc.settings["ipv6_gateway"], "2003::1")
+            pc.settings["ipv6"] = "2003::9"
+            out = Path(tmp) / "v6_out.topo"
+            t.export_topo(out)
+            t2 = Topology.import_topo(out)
+            self.assertEqual(t2.resolve_node("PC1").settings["ipv6"], "2003::9")
+            self.assertEqual(t2.resolve_node("PC1").settings["ipv6_gateway"], "2003::1")
+
 
 class TestCliWorkflow(unittest.TestCase):
     def test_cli_init_add_up_status_down(self) -> None:
@@ -894,16 +1177,24 @@ return
             (sw_dir / "flash.dat").write_bytes(bytes(raw_flash))
 
             mgr = LabManager(topo, lab_dir=lab_dir)
-            exported = mgr.export_device_configs(topo_dir, use_disk_fallback=False)
+            try:
+                exported = mgr.export_device_configs(topo_dir, use_disk_fallback=False)
 
-            r_out = topo_dir / r.id / "vrpcfg.zip"
-            sw_out = topo_dir / sw.id / "flash.efz"
-            self.assertEqual(exported[r.id], r_out)
-            self.assertEqual(exported[sw.id], sw_out)
-            self.assertEqual(r_out.read_bytes(), b"FAKE_VRPCFG_ZIP")
-            self.assertEqual(decode_flash_efz(sw_out.read_bytes()), bytes(raw_flash))
-            self.assertEqual(r.startup_cfg, str(r_out))
-            self.assertEqual(sw.startup_cfg, str(sw_out))
-            # Marked applied in the node work dir so next boot does not replay over CLI
-            self.assertFalse(needs_apply(r_dir, r_out))
+                r_out = topo_dir / r.id / "vrpcfg.zip"
+                sw_out = topo_dir / sw.id / "flash.efz"
+                self.assertEqual(exported[r.id], r_out)
+                self.assertEqual(exported[sw.id], sw_out)
+                self.assertEqual(r_out.read_bytes(), b"FAKE_VRPCFG_ZIP")
+                self.assertEqual(decode_flash_efz(sw_out.read_bytes()), bytes(raw_flash))
+                self.assertEqual(r.startup_cfg, str(r_out))
+                self.assertEqual(sw.startup_cfg, str(sw_out))
+                # Marked applied in the node work dir so next boot does not replay over CLI
+                self.assertFalse(needs_apply(r_dir, r_out))
+
+                # Unsupported model raises explicit NotImplementedError instead of silently booting AR1220
+                topo.add_node("FRSW", name="FRSW1")
+                with self.assertRaises(NotImplementedError):
+                    mgr.start_node("FRSW1")
+            finally:
+                mgr.stop_all()
 

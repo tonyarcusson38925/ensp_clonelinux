@@ -2,6 +2,24 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.9] - 2026-12-25
+
+### Added
+- **原生主机 HTTP / DNS / FTP 协议栈与 `Cloud` UDP 隧道**：新增 [net_services.py](ensp_linux/net_services.py) 并在 `NativeHost` 中接入用户态真实 TCP 三次握手/顺序重组/`FIN`/`RST`、HTTP/1.1 服务端（`Server` 默认 TCP `80`）与 `http get` / `curl` 客户端、RFC 1035 DNS 服务端（`Server` 默认 UDP `53`，支持 `A`/`AAAA`/`NXDOMAIN`）与 `nslookup`、FTP 服务端（`Server` 默认 TCP `21`，`PASV` 模式）与 `ftp ls/get/put` 客户端；`NativeHubBridge`（`Cloud`）新增可选 `udp_bindings` 宿主机 UDP 隧道桥接。
+- **原生主机 IPv6 / NDP / ICMPv6 与 GUI 配置**：支持以太网 `0x86DD`、NDP `NS`/`NA`、ICMPv6 Echo/Time Exceeded、`ipv6` / `ping6` / `ping <ipv6>` / `ndp` 命令；`HostConfigDialog` 新增中英双语 IPv6 地址/前缀/网关编辑与清除，`.topo` 完整双向解析/回写 PC/MCS `-simpc_ipv6*` 与 Server/Client `-ipv6addr*`（实测 3 份 Windows IPv6 实验拓扑往返零差异）。
+- **全部 22/22 官方 WLAN 模板精确建模与 `FRSW` 显式识别**：按 `assets/templates/resource_*.cfg` 补齐 `AP1010SN`–`AP9131DN`（含独立 `AP7050DE` `dt=261`）与 `R230D`/`R250D`（`WLAN_SAP_Base.qcow2`），`InterfaceDef` 增加 `panel_port` 字段，`FRSW` 注册为 `backend="unsupported"`（启动抛出明确 `NotImplementedError`，不再静默回退 `AR1220`）。
+
+### Fixed
+- **`S3700` 接口映射错位导致上行 `GE0/0/1..2` 保持 DOWN**：`models.py` 中 `_s3700_interfaces()` 由 `range(24)` / `24 + j` 修正为 `range(22)` / `22 + j`，与 `wine_switch.py` 及官方 `.topo` 对齐（`中级实训小综合项目.topo` 实测 `LSW3` `GE0/0/1..2` 均 `up/up`，且 `Client1 -> 23.0.0.3:8080` 经 `AR1` NAT + `AR3` NAT-Server 返回真实 `HTTP/1.1 200 OK`）。
+- **`Client` 型号缺失别名被误判为 `AR1220`**：`MODEL_ALIASES` 新增 `"Client": "PC"` 与 `"AP6050": "AP6050DN"`，移除指向 `AP2030DN` 的错误别名（`AP4050DN`/`AP5030DN`/`AP7050DE`）；`resolve_model()` 按精确前缀保留 `AR201`/`AR2220`/`AR2240`/`AR3260`/`AR1220` 各自真实 `device_type_id`。
+- **`.topo` 自定义路由器 `<slot>` 顺序及 `MCS`/`STA` 参数损坏**：`export_topo()` 新增 `_export_slot_index()` 按 `raw_slots` 实际顺序导出索引（修复 `Campus_Network.topo` 重开后 `AR1220` 的 `Ethernet` ↔ `GE` 互换，42 个 `.topo` 往返零差异）；`_update_win_ensp_host_settings()` 优先按 `raw_settings` 格式判断并补齐 `-simsta_*` 解析/回写。
+- **GUI 退出残留子进程与升级兼容细节**：`launch_gui()` 通过 `GLib.unix_signal_add` 注册 `SIGTERM`/`SIGINT` 清理回调调用 `manager.stop_all()`；旧 `host.json` 缺少 `ipv6` 字段时不再覆盖 `.topo` 导入值；FTP `RETR/STOR` 报错时立即释放 `PASV` 端口；修复 `ftp server` 子命令参数偏移及测试 `ResourceWarning`。
+
+### Tests
+- 完整测试套件（`test_core.py`、`test_gui.py`、真实 QEMU/KVM 与 Wine 联调 `test_integration.py`）**36/36 全部通过**（含全部 22 个官方 `resource_*.cfg` 字段级零差异校验、42 个 `.topo` 往返零差异校验及 3 份 IPv6 实验拓扑往返零差异校验）。
+
+---
+
 ## [0.2.8] - 2026-12-24
 
 ### Added
