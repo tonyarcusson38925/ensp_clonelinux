@@ -212,7 +212,7 @@ class HostConfigDialog(Gtk.Window):
             title=parent._tr("host_cfg_title").format(name=node.name, model=node.model),
             application=parent.get_application(),
         )
-        self.set_default_size(520, 540)
+        self.set_default_size(640, 560)
         self.connect("close-request", self._on_close)
 
         key_ctrl = Gtk.EventControllerKey.new()
@@ -419,7 +419,449 @@ class HostConfigDialog(Gtk.Window):
 
         self._lbl_tab_tools = Gtk.Label(label=parent._tr("tab_cli_tools"))
         notebook.append_page(tools_box, self._lbl_tab_tools)
+
+        self._is_server = node.model_def().backend == "native_server"
+        self._svc_tab_labels: list[tuple[str, Gtk.Label]] = []
+        if self._is_server:
+            self._build_server_service_tabs(notebook)
+        else:
+            self._build_client_service_tabs(notebook)
         self.refresh_status()
+
+    def _host_ftp_dir(self) -> Path:
+        d = self.win.lab_dir / "nodes" / self.node_id / "ftp"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _build_client_service_tabs(self, notebook: Gtk.Notebook) -> None:
+        p = self.win
+        # Tab 3: HttpClient (matches Windows eNSP eNSP_PCClient HttpClient tab)
+        hc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for m in ("top", "bottom", "start", "end"):
+            getattr(hc_box, f"set_margin_{m}")(10)
+        url_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl_url = Gtk.Label(label=p._tr("lbl_url"))
+        self._form_labels.append(("lbl_url", lbl_url))
+        self.entry_http_url = Gtk.Entry()
+        self.entry_http_url.set_hexpand(True)
+        self.entry_http_url.set_placeholder_text("http://192.168.50.100/")
+        self.btn_http_fetch = Gtk.Button(label=p._tr("btn_fetch"))
+        self.btn_http_fetch.add_css_class("suggested-action")
+        self.btn_http_save = Gtk.Button(label=p._tr("save"))
+        self.btn_http_fetch.connect("clicked", lambda _b: self._on_http_fetch())
+        self.entry_http_url.connect("activate", lambda _e: self._on_http_fetch())
+        self.btn_http_save.connect("clicked", lambda _b: self._on_http_save())
+        url_row.append(lbl_url)
+        url_row.append(self.entry_http_url)
+        url_row.append(self.btn_http_fetch)
+        url_row.append(self.btn_http_save)
+        hc_box.append(url_row)
+
+        self.http_view = Gtk.TextView()
+        self.http_view.set_editable(False)
+        self.http_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.http_view.add_css_class("cfg-console")
+        self.http_buf = self.http_view.get_buffer()
+        hc_scroll = Gtk.ScrolledWindow(vexpand=True)
+        hc_scroll.set_child(self.http_view)
+        hc_box.append(hc_scroll)
+        lbl_hc = Gtk.Label(label=p._tr("tab_httpclient"))
+        self._svc_tab_labels.append(("tab_httpclient", lbl_hc))
+        notebook.append_page(hc_box, lbl_hc)
+
+        # Tab 4: FtpClient (matches Windows eNSP eNSP_PCClient FtpClient tab)
+        fc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for m in ("top", "bottom", "start", "end"):
+            getattr(fc_box, f"set_margin_{m}")(10)
+        cfg_grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+        self.entry_ftp_host = Gtk.Entry(placeholder_text="192.168.50.100", hexpand=True)
+        self.entry_ftp_port = Gtk.Entry(text="21")
+        self.entry_ftp_port.set_width_chars(6)
+        self.entry_ftp_user = Gtk.Entry(text="anonymous", hexpand=True)
+        self.entry_ftp_pass = Gtk.Entry(text="ensp@", visibility=False, hexpand=True)
+        for col, (k, w) in enumerate((
+            ("lbl_server_addr", self.entry_ftp_host),
+            ("lbl_port", self.entry_ftp_port),
+        )):
+            lb = Gtk.Label(label=p._tr(k), xalign=1.0)
+            self._form_labels.append((k, lb))
+            cfg_grid.attach(lb, col * 2, 0, 1, 1)
+            cfg_grid.attach(w, col * 2 + 1, 0, 1, 1)
+        for col, (k, w) in enumerate((
+            ("lbl_user", self.entry_ftp_user),
+            ("lbl_pass", self.entry_ftp_pass),
+        )):
+            lb = Gtk.Label(label=p._tr(k), xalign=1.0)
+            self._form_labels.append((k, lb))
+            cfg_grid.attach(lb, col * 2, 1, 1, 1)
+            cfg_grid.attach(w, col * 2 + 1, 1, 1, 1)
+        self.btn_ftp_login = Gtk.Button(label=p._tr("btn_login_list"))
+        self.btn_ftp_login.add_css_class("suggested-action")
+        self.btn_ftp_login.connect("clicked", lambda _b: self._on_ftp_list())
+        cfg_grid.attach(self.btn_ftp_login, 4, 0, 1, 2)
+        fc_box.append(cfg_grid)
+
+        panes = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, vexpand=True)
+        # Local files
+        loc_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+        lbl_loc = Gtk.Label(label=p._tr("local_files"), xalign=0.0)
+        self._form_labels.append(("local_files", lbl_loc))
+        self.ftp_local_list = Gtk.ListBox()
+        self.ftp_local_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        loc_scr = Gtk.ScrolledWindow(vexpand=True)
+        loc_scr.set_child(self.ftp_local_list)
+        self.btn_ftp_upload = Gtk.Button(label=p._tr("btn_upload"))
+        self.btn_ftp_upload.connect("clicked", lambda _b: self._on_ftp_transfer("put"))
+        loc_col.append(lbl_loc)
+        loc_col.append(loc_scr)
+        loc_col.append(self.btn_ftp_upload)
+        # Server files
+        srv_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+        lbl_srv = Gtk.Label(label=p._tr("server_files"), xalign=0.0)
+        self._form_labels.append(("server_files", lbl_srv))
+        self.ftp_remote_list = Gtk.ListBox()
+        self.ftp_remote_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        srv_scr = Gtk.ScrolledWindow(vexpand=True)
+        srv_scr.set_child(self.ftp_remote_list)
+        self.btn_ftp_download = Gtk.Button(label=p._tr("btn_download"))
+        self.btn_ftp_download.connect("clicked", lambda _b: self._on_ftp_transfer("get"))
+        srv_col.append(lbl_srv)
+        srv_col.append(srv_scr)
+        srv_col.append(self.btn_ftp_download)
+        panes.append(loc_col)
+        panes.append(srv_col)
+        fc_box.append(panes)
+
+        self.lbl_ftp_status = Gtk.Label(xalign=0.0, wrap=True)
+        self.lbl_ftp_status.add_css_class("cfg-muted")
+        fc_box.append(self.lbl_ftp_status)
+        self._refresh_ftp_local_list()
+
+        lbl_fc = Gtk.Label(label=p._tr("tab_ftpclient"))
+        self._svc_tab_labels.append(("tab_ftpclient", lbl_fc))
+        notebook.append_page(fc_box, lbl_fc)
+
+    def _build_server_service_tabs(self, notebook: Gtk.Notebook) -> None:
+        p = self.win
+        runner = p.manager.runners.get(self.node_id)
+        fdir = str(self._host_ftp_dir())
+
+        # Tab 3: HttpServer
+        hs_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for m in ("top", "bottom", "start", "end"):
+            getattr(hs_box, f"set_margin_{m}")(12)
+        hg = Gtk.Grid(column_spacing=10, row_spacing=8)
+        lb_hp = Gtk.Label(label=p._tr("lbl_port"), xalign=1.0)
+        self._form_labels.append(("lbl_port", lb_hp))
+        self.entry_hs_port = Gtk.Entry(text=str(getattr(runner, "http_port", 80)))
+        self.entry_hs_port.set_width_chars(8)
+        lb_hr = Gtk.Label(label=p._tr("lbl_root_dir"), xalign=1.0)
+        self._form_labels.append(("lbl_root_dir", lb_hr))
+        lbl_hr_val = Gtk.Label(label=fdir, xalign=0.0, selectable=True, wrap=True)
+        hg.attach(lb_hp, 0, 0, 1, 1)
+        hg.attach(self.entry_hs_port, 1, 0, 1, 1)
+        hg.attach(lb_hr, 0, 1, 1, 1)
+        hg.attach(lbl_hr_val, 1, 1, 2, 1)
+        hs_box.append(hg)
+        h_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_hs_start = Gtk.Button(label=p._tr("start_node"))
+        b_hs_start.add_css_class("suggested-action")
+        b_hs_stop = Gtk.Button(label=p._tr("stop_node"))
+        self.lbl_hs_status = Gtk.Label(xalign=0.0, hexpand=True)
+        b_hs_start.connect("clicked", lambda _b: self._on_server_svc_toggle("http", True))
+        b_hs_stop.connect("clicked", lambda _b: self._on_server_svc_toggle("http", False))
+        h_btns.append(b_hs_start)
+        h_btns.append(b_hs_stop)
+        h_btns.append(self.lbl_hs_status)
+        hs_box.append(h_btns)
+        lbl_hs = Gtk.Label(label=p._tr("tab_httpserver"))
+        self._svc_tab_labels.append(("tab_httpserver", lbl_hs))
+        notebook.append_page(hs_box, lbl_hs)
+
+        # Tab 4: FtpServer
+        fs_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for m in ("top", "bottom", "start", "end"):
+            getattr(fs_box, f"set_margin_{m}")(12)
+        fg = Gtk.Grid(column_spacing=10, row_spacing=8)
+        lb_fp = Gtk.Label(label=p._tr("lbl_port"), xalign=1.0)
+        self._form_labels.append(("lbl_port", lb_fp))
+        self.entry_fs_port = Gtk.Entry(text=str(getattr(runner, "ftp_port", 21)))
+        self.entry_fs_port.set_width_chars(8)
+        lb_fr = Gtk.Label(label=p._tr("lbl_root_dir"), xalign=1.0)
+        self._form_labels.append(("lbl_root_dir", lb_fr))
+        lbl_fr_val = Gtk.Label(label=fdir, xalign=0.0, selectable=True, wrap=True)
+        fg.attach(lb_fp, 0, 0, 1, 1)
+        fg.attach(self.entry_fs_port, 1, 0, 1, 1)
+        fg.attach(lb_fr, 0, 1, 1, 1)
+        fg.attach(lbl_fr_val, 1, 1, 2, 1)
+        fs_box.append(fg)
+        f_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_fs_start = Gtk.Button(label=p._tr("start_node"))
+        b_fs_start.add_css_class("suggested-action")
+        b_fs_stop = Gtk.Button(label=p._tr("stop_node"))
+        self.lbl_fs_status = Gtk.Label(xalign=0.0, hexpand=True)
+        b_fs_start.connect("clicked", lambda _b: self._on_server_svc_toggle("ftp", True))
+        b_fs_stop.connect("clicked", lambda _b: self._on_server_svc_toggle("ftp", False))
+        f_btns.append(b_fs_start)
+        f_btns.append(b_fs_stop)
+        f_btns.append(self.lbl_fs_status)
+        fs_box.append(f_btns)
+        lbl_fs = Gtk.Label(label=p._tr("tab_ftpserver"))
+        self._svc_tab_labels.append(("tab_ftpserver", lbl_fs))
+        notebook.append_page(fs_box, lbl_fs)
+
+        # Tab 5: DNSServer
+        ds_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for m in ("top", "bottom", "start", "end"):
+            getattr(ds_box, f"set_margin_{m}")(10)
+        d_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_ds_start = Gtk.Button(label=p._tr("start_node"))
+        b_ds_start.add_css_class("suggested-action")
+        b_ds_stop = Gtk.Button(label=p._tr("stop_node"))
+        self.lbl_ds_status = Gtk.Label(xalign=0.0, hexpand=True)
+        b_ds_start.connect("clicked", lambda _b: self._on_server_svc_toggle("dns", True))
+        b_ds_stop.connect("clicked", lambda _b: self._on_server_svc_toggle("dns", False))
+        d_top.append(b_ds_start)
+        d_top.append(b_ds_stop)
+        d_top.append(self.lbl_ds_status)
+        ds_box.append(d_top)
+
+        d_form = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.entry_dns_dom = Gtk.Entry(placeholder_text="www.lab.local", hexpand=True)
+        self.entry_dns_ip = Gtk.Entry(placeholder_text="192.168.50.100", hexpand=True)
+        b_d_add = Gtk.Button(label=p._tr("btn_add"))
+        b_d_del = Gtk.Button(label=p._tr("btn_del"))
+        b_d_add.connect("clicked", lambda _b: self._on_dns_record_change("add"))
+        b_d_del.connect("clicked", lambda _b: self._on_dns_record_change("del"))
+        d_form.append(self.entry_dns_dom)
+        d_form.append(self.entry_dns_ip)
+        d_form.append(b_d_add)
+        d_form.append(b_d_del)
+        ds_box.append(d_form)
+
+        self.dns_list = Gtk.ListBox()
+        self.dns_list.connect("row-selected", self._on_dns_row_selected)
+        ds_scr = Gtk.ScrolledWindow(vexpand=True)
+        ds_scr.set_child(self.dns_list)
+        ds_box.append(ds_scr)
+        self._refresh_server_svc_views()
+
+        lbl_ds = Gtk.Label(label=p._tr("tab_dnsserver"))
+        self._svc_tab_labels.append(("tab_dnsserver", lbl_ds))
+        notebook.append_page(ds_box, lbl_ds)
+
+    def _clear_listbox(self, lb: Gtk.ListBox) -> None:
+        while True:
+            row = lb.get_row_at_index(0)
+            if row is None:
+                break
+            lb.remove(row)
+
+    def _refresh_ftp_local_list(self) -> None:
+        if not hasattr(self, "ftp_local_list"):
+            return
+        self._clear_listbox(self.ftp_local_list)
+        for entry in sorted(self._host_ftp_dir().iterdir(), key=lambda x: x.name.lower()):
+            if entry.is_file():
+                lbl = Gtk.Label(label=f"{entry.name} ({entry.stat().st_size} B)", xalign=0.0)
+                lbl.set_margin_start(6)
+                lbl.set_margin_end(6)
+                lbl.set_margin_top(3)
+                lbl.set_margin_bottom(3)
+                row = Gtk.ListBoxRow()
+                row.set_child(lbl)
+                row._fname = entry.name  # type: ignore[attr-defined]
+                self.ftp_local_list.append(row)
+
+    def _on_http_fetch(self) -> None:
+        runner = self.win.manager.runners.get(self.node_id)
+        if not isinstance(runner, NativeHost) or not runner.is_alive():
+            self.http_buf.set_text(self.win._tr("host_not_running"))
+            return
+        url = self.entry_http_url.get_text().strip()
+        if not url:
+            return
+        self.btn_http_fetch.set_sensitive(False)
+        self.http_buf.set_text(self.win._tr("pinging"))
+
+        def _work() -> None:
+            res = runner.http_get(url)
+            GLib.idle_add(lambda: (None if self._closed else (self.http_buf.set_text(res), self.btn_http_fetch.set_sensitive(True)), False)[1])
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_http_save(self) -> None:
+        start, end = self.http_buf.get_bounds()
+        txt = self.http_buf.get_text(start, end, True)
+        if not txt:
+            return
+        body = txt.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in txt else (txt.split("\n\n", 1)[1] if "\n\n" in txt else txt)
+        out = self._host_ftp_dir() / "index.html"
+        out.write_text(body, encoding="utf-8")
+        self._refresh_ftp_local_list()
+        self.http_buf.set_text(txt + f"\n\n[Saved body to {out}]")
+
+    def _on_ftp_list(self) -> None:
+        runner = self.win.manager.runners.get(self.node_id)
+        if not isinstance(runner, NativeHost) or not runner.is_alive():
+            self.lbl_ftp_status.set_text(self.win._tr("host_not_running"))
+            return
+        host = self.entry_ftp_host.get_text().strip()
+        if not host:
+            return
+        try:
+            port = int(self.entry_ftp_port.get_text().strip() or "21")
+        except ValueError:
+            self.lbl_ftp_status.set_text("Invalid FTP port")
+            return
+        self.btn_ftp_login.set_sensitive(False)
+        self.lbl_ftp_status.set_text("Connecting...")
+
+        def _work() -> None:
+            out = runner._ftp_client_op(host, "LIST", port=port)
+
+            def _done() -> bool:
+                if self._closed:
+                    return False
+                self.btn_ftp_login.set_sensitive(True)
+                self._clear_listbox(self.ftp_remote_list)
+                for ln in out.splitlines():
+                    parts = ln.split()
+                    if not parts:
+                        continue
+                    fname = parts[-1]
+                    if ln.startswith(("FTP ", "Error:", "(empty")):
+                        continue
+                    lbl = Gtk.Label(label=ln, xalign=0.0)
+                    lbl.set_margin_start(6)
+                    lbl.set_margin_top(3)
+                    lbl.set_margin_bottom(3)
+                    row = Gtk.ListBoxRow()
+                    row.set_child(lbl)
+                    row._fname = fname  # type: ignore[attr-defined]
+                    self.ftp_remote_list.append(row)
+                self.lbl_ftp_status.set_text("OK" if not out.startswith(("FTP ", "Error:")) else out)
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_ftp_transfer(self, op: str) -> None:
+        runner = self.win.manager.runners.get(self.node_id)
+        if not isinstance(runner, NativeHost) or not runner.is_alive():
+            self.lbl_ftp_status.set_text(self.win._tr("host_not_running"))
+            return
+        host = self.entry_ftp_host.get_text().strip()
+        if not host:
+            return
+        try:
+            port = int(self.entry_ftp_port.get_text().strip() or "21")
+        except ValueError:
+            self.lbl_ftp_status.set_text("Invalid FTP port")
+            return
+        lb = self.ftp_local_list if op == "put" else self.ftp_remote_list
+        sel = lb.get_selected_row()
+        if sel is None or not hasattr(sel, "_fname"):
+            self.lbl_ftp_status.set_text("Select a file first")
+            return
+        fname = sel._fname  # type: ignore[attr-defined]
+        self.lbl_ftp_status.set_text(f"{op.upper()} {fname}...")
+
+        def _work() -> None:
+            if op == "put":
+                res = runner._ftp_client_op(host, "STOR", remote_name=fname, local_name=fname, port=port)
+            else:
+                res = runner._ftp_client_op(host, "RETR", remote_name=fname, local_name=fname, port=port)
+
+            def _done() -> bool:
+                if self._closed:
+                    return False
+                self.lbl_ftp_status.set_text(res)
+                self._refresh_ftp_local_list()
+                if op == "put":
+                    self._on_ftp_list()
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_server_svc_toggle(self, svc: str, start: bool) -> None:
+        runner = self.win.manager.runners.get(self.node_id)
+        if not isinstance(runner, NativeHost) or not runner.is_alive():
+            msg = self.win._tr("host_not_running")
+            {"http": self.lbl_hs_status, "ftp": self.lbl_fs_status, "dns": self.lbl_ds_status}[svc].set_text(msg)
+            return
+        if svc == "http":
+            if start:
+                runner.exec_line(f"http server start {self.entry_hs_port.get_text().strip() or '80'}")
+            else:
+                runner.exec_line("http server stop")
+        elif svc == "ftp":
+            if start:
+                runner.exec_line(f"ftp server start {self.entry_fs_port.get_text().strip() or '21'}")
+            else:
+                runner.exec_line("ftp server stop")
+        elif svc == "dns":
+            runner.exec_line("dns server start" if start else "dns server stop")
+        self._refresh_server_svc_views()
+
+    def _on_dns_row_selected(self, _lb, row) -> None:
+        if row is not None and hasattr(row, "_dns_pair"):
+            dom, ip_s = row._dns_pair  # type: ignore[attr-defined]
+            self.entry_dns_dom.set_text(dom)
+            self.entry_dns_ip.set_text(ip_s)
+
+    def _on_dns_record_change(self, action: str) -> None:
+        runner = self.win.manager.runners.get(self.node_id)
+        dom = self.entry_dns_dom.get_text().strip()
+        ip_s = self.entry_dns_ip.get_text().strip()
+        if not dom:
+            return
+        if isinstance(runner, NativeHost):
+            if action == "add" and ip_s:
+                msg = runner.exec_line(f"dns add {dom} {ip_s}")
+            else:
+                msg = runner.exec_line(f"dns del {dom}")
+            self.lbl_ds_status.set_text(msg)
+            self.win.manager.sync_host_settings()
+            self.win._mark_dirty()
+        else:
+            node = self.win.topo.resolve_node(self.node_id)
+            recs = dict(node.settings.get("dns_records") or {})
+            if action == "add" and ip_s:
+                recs[dom.lower().rstrip(".")] = ip_s
+            else:
+                recs.pop(dom.lower().rstrip("."), None)
+            node.settings = {**node.settings, "dns_records": recs}
+            self.win._mark_dirty()
+        self._refresh_server_svc_views()
+
+    def _refresh_server_svc_views(self) -> None:
+        if not self._is_server:
+            return
+        runner = self.win.manager.runners.get(self.node_id)
+        if isinstance(runner, NativeHost):
+            self.lbl_hs_status.set_text(runner.exec_line("http server status"))
+            self.lbl_fs_status.set_text(runner.exec_line("ftp server status"))
+            self.lbl_ds_status.set_text(runner.exec_line("dns server status"))
+            recs = dict(runner.dns_records)
+        else:
+            self.lbl_hs_status.set_text(self.win._tr("status_stopped"))
+            self.lbl_fs_status.set_text(self.win._tr("status_stopped"))
+            self.lbl_ds_status.set_text(self.win._tr("status_stopped"))
+            recs = dict(self.win.manager.get_host_config(self.node_id).get("dns_records") or {})
+        self._clear_listbox(self.dns_list)
+        for dom, ip_s in sorted(recs.items()):
+            lbl = Gtk.Label(label=f"{dom:<28} {ip_s}", xalign=0.0)
+            lbl.set_margin_start(6)
+            lbl.set_margin_top(3)
+            lbl.set_margin_bottom(3)
+            row = Gtk.ListBoxRow()
+            row.set_child(lbl)
+            row._dns_pair = (dom, ip_s)  # type: ignore[attr-defined]
+            self.dns_list.append(row)
 
     def refresh_lang(self) -> None:
         if self._closed:
@@ -428,6 +870,8 @@ class HostConfigDialog(Gtk.Window):
             lbl.set_text(self.win._tr(key))
         self._lbl_tab_basic.set_text(self.win._tr("tab_basic_cfg"))
         self._lbl_tab_tools.set_text(self.win._tr("tab_cli_tools"))
+        for key, lbl in self._svc_tab_labels:
+            lbl.set_text(self.win._tr(key))
         self._lbl_ping_target.set_text(self.win._tr("ping_target"))
         self._lbl_ping_count.set_text(self.win._tr("ping_count"))
         self.radio_static.set_label(self.win._tr("mode_static"))
@@ -496,6 +940,8 @@ class HostConfigDialog(Gtk.Window):
             self.btn_power.set_label(self.win._tr("start_node"))
             self.btn_power.remove_css_class("destructive-action")
             self.btn_power.add_css_class("suggested-action")
+        if hasattr(self, "_is_server") and self._is_server:
+            self._refresh_server_svc_views()
 
     def _toggle_power(self) -> None:
         st = self.win.manager.node_state(self.node_id)

@@ -182,6 +182,24 @@ class TestGui(unittest.TestCase):
             host.state = "running"
             host.last_error = ""
 
+            # Client dialog exposes HttpClient & FtpClient tabs; Server exposes HttpServer/FtpServer/DNSServer
+            self.assertTrue(hasattr(dlg, "entry_http_url"))
+            self.assertTrue(hasattr(dlg, "entry_ftp_host"))
+            self.assertTrue(hasattr(dlg, "ftp_local_list"))
+            self.assertTrue(hasattr(dlg, "ftp_remote_list"))
+            win._add_node_from_palette("Server")
+            srv = win.topo.nodes[-1]
+            win._open_host_config_dialog(srv.id)
+            sdlg = win._config_dialogs[srv.id]
+            self.assertTrue(hasattr(sdlg, "entry_hs_port"))
+            self.assertTrue(hasattr(sdlg, "entry_fs_port"))
+            self.assertTrue(hasattr(sdlg, "dns_list"))
+            sdlg.entry_dns_dom.set_text("web.lab.local")
+            sdlg.entry_dns_ip.set_text("192.168.50.100")
+            sdlg._on_dns_record_change("add")
+            self.assertEqual(srv.settings["dns_records"]["web.lab.local"], "192.168.50.100")
+            sdlg.close()
+
             win._delete_node(pc.id)
             self.assertNotIn(pc.id, win._config_dialogs)
         finally:

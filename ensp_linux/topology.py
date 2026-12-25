@@ -161,22 +161,28 @@ def _parse_win_ensp_host_settings(raw: str) -> dict:
     v6_raw = pairs.get("simpc_ipv6", "") or pairs.get("ipv6addr", "")
     v6_pfx_raw = pairs.get("simpc_prefix", "") or pairs.get("prefixlen", "")
     v6_gw_raw = pairs.get("simpc_gatewayv6", "") or pairs.get("ipv6gateway", "")
-    if v6_raw and v6_raw not in ("::", "0::0"):
-        try:
-            v6_addr = str(ipaddress.IPv6Address(v6_raw))
-            pfx = int(v6_pfx_raw) if v6_pfx_raw else 64
-            if not (0 <= pfx <= 128):
-                pfx = 64
-            # Ignore eNSP's placeholder default 2000::2/64 on Server unless explicitly customized
-            out["ipv6"] = v6_addr
-            out["ipv6_prefix"] = pfx
-        except ValueError:
-            pass
-    if v6_gw_raw and v6_gw_raw not in ("::", "0::0"):
-        try:
-            out["ipv6_gateway"] = str(ipaddress.IPv6Address(v6_gw_raw))
-        except ValueError:
-            pass
+    is_srv_placeholder = (
+        "ipv6addr" in pairs
+        and v6_raw == "2000::2"
+        and (v6_pfx_raw in ("", "64"))
+        and v6_gw_raw == "2000::1"
+    )
+    if not is_srv_placeholder:
+        if v6_raw and v6_raw not in ("::", "0::0"):
+            try:
+                v6_addr = str(ipaddress.IPv6Address(v6_raw))
+                pfx = int(v6_pfx_raw) if v6_pfx_raw else 64
+                if not (0 <= pfx <= 128):
+                    pfx = 64
+                out["ipv6"] = v6_addr
+                out["ipv6_prefix"] = pfx
+            except ValueError:
+                pass
+        if v6_gw_raw and v6_gw_raw not in ("::", "0::0"):
+            try:
+                out["ipv6_gateway"] = str(ipaddress.IPv6Address(v6_gw_raw))
+            except ValueError:
+                pass
     return out
 
 

@@ -28,8 +28,17 @@ def _parse_endpoint(spec: str) -> tuple[str, str]:
 
 
 def _lab_dir_for(topo_path: Path, topo: Topology) -> Path:
+    # Share the GUI's projects/<topo.name> directory so saved flash.dat / disk.qcow2 / host.json
+    # stay unified between `ensp gui` and `ensp up -d`. Fall back to the hashed path only if a
+    # legacy hashed directory already exists without a canonical one.
+    canonical = PROJECTS_DIR / topo.name
+    if canonical.exists():
+        return canonical
     digest = hashlib.sha1(str(topo_path.resolve()).encode("utf-8")).hexdigest()[:8]
-    return PROJECTS_DIR / f"{topo.name}_{digest}"
+    hashed = PROJECTS_DIR / f"{topo.name}_{digest}"
+    if hashed.exists():
+        return hashed
+    return canonical
 
 
 def _cmd_init_assets(args: argparse.Namespace) -> int:

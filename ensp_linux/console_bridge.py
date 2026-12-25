@@ -22,6 +22,7 @@ class TcpConsoleProxy:
         self._srv: socket.socket | None = None
         self._upstream: socket.socket | None = None
         self._clients: list[socket.socket] = []
+        self._client_last_cr: set[socket.socket] = set()
         self._tail: deque[bytes] = deque(maxlen=64)
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -59,6 +60,7 @@ class TcpConsoleProxy:
     def _drop_client(self, c: socket.socket) -> None:
         if c in self._clients:
             self._clients.remove(c)
+        self._client_last_cr.discard(c)
         try:
             c.close()
         except OSError:
@@ -164,11 +166,25 @@ class TcpConsoleProxy:
                         with self._lock:
                             self._drop_client(sock)
                         continue
+                    # Collapse CRLF -> CR on client->VRP input so scripts sending "cmd\r\n"
+                    # do not feed a spurious empty line to VRP prompts.
                     with self._lock:
+                        prev_cr = sock in self._client_last_cr
+                        norm = bytearray()
+                        for b in chunk:
+                            if b == 10 and prev_cr:
+                                prev_cr = False
+                                continue
+                            norm.append(b)
+                            prev_cr = b == 13
+                        if prev_cr:
+                            self._client_last_cr.add(sock)
+                        else:
+                            self._client_last_cr.discard(sock)
                         cur_up = self._upstream
-                    if cur_up is not None:
+                    if cur_up is not None and norm:
                         try:
-                            cur_up.sendall(chunk)
+                            cur_up.sendall(bytes(norm))
                         except OSError:
                             pass
 

@@ -1407,7 +1407,7 @@ class NativeHost:
             with self._lock:
                 self._tcp_client_conns.pop(conn["ckey"], None)
 
-    def _ftp_client_op(self, server_ref: str, op: str, remote_name: str = "", local_name: str = "") -> str:
+    def _ftp_client_op(self, server_ref: str, op: str, remote_name: str = "", local_name: str = "", *, port: int = 21) -> str:
         if not self._running or not self.ip_addr:
             return "Error: host is not running or IP address not configured."
         try:
@@ -1417,7 +1417,7 @@ class NativeHost:
         hint = self._route_hint(target_ip)
         if hint:
             return f"FTP failed: {hint}"
-        ctrl = self._tcp_open_client(target_ip, 21)
+        ctrl = self._tcp_open_client(target_ip, int(port))
         if isinstance(ctrl, str):
             return f"FTP failed: {ctrl}"
         try:
@@ -1735,23 +1735,27 @@ class NativeHost:
             return [f"Tracert {target_ip} failed: {hint}"]
         lines = [f"Traceroute to {target_ip}, {max_hops} hops max:"]
         for hop in range(1, max_hops + 1):
-            with self._lock:
-                self._icmp_seq = (self._icmp_seq + 1) & 0xFFFF
-                seq = self._icmp_seq
-                ev = threading.Event()
-                self._ping_events[seq] = ev
-            t0 = time.monotonic()
-            icmp = struct.pack("!BBHHH", 8, 0, 0, self._icmp_ident, seq) + b"eNSP-PC-Ping-32-Byte-Payload-00!"
-            icmp = icmp[:2] + struct.pack("!H", _checksum(icmp)) + icmp[4:]
-            sent = self._send_ipv4(target_ip, 1, icmp, ttl=hop)
             rep = None
-            if sent and ev.wait(timeout=1.0):
+            t0 = time.monotonic()
+            for _probe in range(2):
                 with self._lock:
-                    rep = self._ping_results.pop(seq, None)
-                    self._ping_events.pop(seq, None)
-            else:
-                with self._lock:
-                    self._ping_events.pop(seq, None)
+                    self._icmp_seq = (self._icmp_seq + 1) & 0xFFFF
+                    seq = self._icmp_seq
+                    ev = threading.Event()
+                    self._ping_events[seq] = ev
+                t0 = time.monotonic()
+                icmp = struct.pack("!BBHHH", 8, 0, 0, self._icmp_ident, seq) + b"eNSP-PC-Ping-32-Byte-Payload-00!"
+                icmp = icmp[:2] + struct.pack("!H", _checksum(icmp)) + icmp[4:]
+                sent = self._send_ipv4(target_ip, 1, icmp, ttl=hop)
+                if sent and ev.wait(timeout=1.2):
+                    with self._lock:
+                        rep = self._ping_results.pop(seq, None)
+                        self._ping_events.pop(seq, None)
+                    if rep is not None:
+                        break
+                else:
+                    with self._lock:
+                        self._ping_events.pop(seq, None)
             if rep is None:
                 lines.append(f"  {hop:>2}   *  Request timeout")
                 continue
@@ -1915,8 +1919,16 @@ class NativeHost:
                 sub = rest_args[0].lower() if rest_args else "status"
                 rest_args = rest_args[1:]
             if sub == "start":
+                if rest_args:
+                    try:
+                        p = int(rest_args[0])
+                        if not (1 <= p <= 65535):
+                            return "Error: port must be 1..65535"
+                        self.ftp_port = p
+                    except ValueError:
+                        return "Error: invalid port"
                 self.ftp_enabled = True
-                return "FTP server started on TCP port 21 (PASV)"
+                return f"FTP server started on TCP port {self.ftp_port} (PASV)"
             if sub == "stop":
                 with self._lock:
                     self.ftp_enabled = False

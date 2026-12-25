@@ -1047,6 +1047,8 @@ class WineSwitchRunner(_BaseWineVrpRunner):
         if sel is None or tx is None:
             return
         last_sync = 0.0
+        running_since = 0.0
+        post_boot_resynced = False
         while self._running:
             try:
                 events = sel.select(timeout=0.3)
@@ -1075,6 +1077,29 @@ class WineSwitchRunner(_BaseWineVrpRunner):
                         self.fabric.send_from(self.node_id, _if_name, pkt)
 
             now = time.monotonic()
+            # One-time post-boot DOWN->UP edge pulse on connected ports so ports that missed
+            # initial keepalives during concurrent eNSP_Switch.exe startup never stay stuck DOWN.
+            if not post_boot_resynced and self.state == "running" and not self._cfg_applying:
+                if running_since == 0.0:
+                    running_since = now
+                elif now - running_since >= 2.0:
+                    post_boot_resynced = True
+                    connected = [sw_lport for _n, sw_lport, _s, ep, _p in self._port_entries if ep.peer is not None]
+                    for sw_lport in connected:
+                        try:
+                            tx.sendto(_LINK_KEEPALIVE_DOWN, ("127.0.0.1", sw_lport))
+                        except OSError:
+                            pass
+                    if connected:
+                        time.sleep(0.25)
+                        for sw_lport in connected:
+                            try:
+                                tx.sendto(_LINK_KEEPALIVE_UP, ("127.0.0.1", sw_lport))
+                            except OSError:
+                                pass
+                    last_sync = time.monotonic()
+                    continue
+
             if now - last_sync >= 1.0:
                 last_sync = now
                 for i, (if_name, sw_lport, py_sock, ep, prev_up) in enumerate(self._port_entries):

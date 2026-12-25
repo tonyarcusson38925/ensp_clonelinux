@@ -2,6 +2,24 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.10] - 2026-12-25
+
+### Added
+- **Windows 同款 `Client` / `Server` 图形化业务选项卡**：对照原版 `eNSP_PCClient.exe` / `eNSP_PCServer.exe` 语言资源，在 `HostConfigDialog`（默认尺寸 `640×560`，中英双语实时切换、后台异步执行）中新增：
+  - `PC` / `Client`：**`HttpClient`**（URL 获取、响应预览、保存至 `ftp/index.html`）与 **`FtpClient`**（地址/端口/账密、登录/刷新、双栏本地与服务器文件列表、上传/下载）；
+  - `Server`：**`HttpServer`**、**`FtpServer`**（端口、启停、状态、根目录）与 **`DNSServer`**（启停、域名/IP 增改删与记录点选列表）。
+
+### Fixed
+- **Wine 交换机并发启动后个别端口卡在 `DOWN`**：`WineSwitchRunner._udp_loop()` 在进入 `running` 且配置重放结束后约 `2s`，对已连线端口执行一次 `DOWN → 0.25s → UP` keepalive 边沿脉冲，避免错过初始边沿（如 `LSW2` `GE0/0/2–GE0/0/4`）。
+- **CLI `ensp up -d` 与 GUI 目录分裂导致未载入已保存配置**：`cli.py` 中 `_lab_dir_for()` 改为优先复用 GUI 同名目录 `projects/<topo.name>`（仅在无同名目录且存在旧哈希目录时回退），双方共享同一份 `flash.dat` / `disk.qcow2` / `host.json`。
+- **AR 控制台 `\r\n` 误触空行**：`TcpConsoleProxy` 按客户端连接将 `client → VRP` 方向的 `\r\n`（含跨分片拆分）折叠为单个 `\r`，避免自动化脚本发送 `save\r\n` 时被 VRP 拒绝。
+- **首次 `tracert` 超时与 Server/Client 出厂占位 IPv6**：`NativeHost.tracert()` 超时自动重试 1 次（单次 `1.2s`）；`_parse_win_ensp_host_settings()` 过滤 Server/Client 的出厂占位 `2000::2/64 gw 2000::1`（保留 `raw_settings` 无损写回）。
+
+### Tests
+- 新增 CLI/GUI 目录统一、Server 占位 IPv6 过滤、`TcpConsoleProxy` `\r\n` 折叠与 `HttpClient`/`FtpClient`/`HttpServer`/`FtpServer`/`DNSServer` 选项卡测试；`test_core.py` + `test_gui.py` 共 **33/33** 通过，并额外通过 `test_wine_multiple_switches_concurrent_boot` 与 `test_two_ar1220_routers_boot_and_ping` 真机集成回归（**2/2**）。
+
+---
+
 ## [0.2.9] - 2026-12-25
 
 ### Added

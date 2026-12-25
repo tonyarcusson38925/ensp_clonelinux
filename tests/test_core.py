@@ -834,6 +834,83 @@ class TestNativeHostsAndFabric(unittest.TestCase):
             self.assertEqual(t2.resolve_node("PC1").settings["ipv6"], "2003::9")
             self.assertEqual(t2.resolve_node("PC1").settings["ipv6_gateway"], "2003::1")
 
+    def test_lab_dir_unified_crlf_norm_and_srv_v6_placeholder(self) -> None:
+        import socket
+        import threading
+        from ensp_linux.cli import _lab_dir_for
+        from ensp_linux.config import PROJECTS_DIR
+        from ensp_linux.console_bridge import TcpConsoleProxy
+        from ensp_linux.net_fabric import alloc_free_tcp_port, release_tcp_port
+        from ensp_linux.topology import _parse_win_ensp_host_settings
+
+        # 1) CLI _lab_dir_for defaults to GUI's canonical PROJECTS_DIR / topo.name
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Topology(name="__unit_unified_lab_dir_check__")
+            p = Path(tmp) / "lab.topo"
+            self.assertEqual(_lab_dir_for(p, t), PROJECTS_DIR / t.name)
+
+        # 2) Server/Client placeholder 2000::2/64 gw 2000::1 is ignored; custom IPv6 is kept
+        ph = _parse_win_ensp_host_settings(
+            "-ipaddr 192.168.50.100 -ipmask 255.255.255.0 -gateway 192.168.50.1 "
+            "-ipv6addr 2000::2 -ipv6gateway 2000::1 -prefixlen 64"
+        )
+        self.assertNotIn("ipv6", ph)
+        cust = _parse_win_ensp_host_settings(
+            "-ipaddr 192.168.50.100 -ipmask 255.255.255.0 -gateway 192.168.50.1 "
+            "-ipv6addr 2001:db8::99 -ipv6gateway 2001:db8::1 -prefixlen 64"
+        )
+        self.assertEqual(cust["ipv6"], "2001:db8::99")
+
+        # 3) TcpConsoleProxy collapses CRLF -> CR across single and split chunks
+        p_listen = alloc_free_tcp_port()
+        p_up = alloc_free_tcp_port()
+        got = bytearray()
+        done = threading.Event()
+        up_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        up_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        up_srv.bind(("127.0.0.1", p_up))
+        up_srv.listen(1)
+
+        def _up_reader() -> None:
+            conn, _ = up_srv.accept()
+            conn.settimeout(0.5)
+            try:
+                while not done.is_set():
+                    try:
+                        c = conn.recv(1024)
+                        if not c:
+                            break
+                        got.extend(c)
+                        if len(got) >= 8:
+                            break
+                    except socket.timeout:
+                        pass
+            finally:
+                conn.close()
+                up_srv.close()
+
+        th = threading.Thread(target=_up_reader, daemon=True)
+        th.start()
+        proxy = TcpConsoleProxy(p_listen, p_up, name="test-crlf")
+        try:
+            proxy.start()
+            up_cli = socket.create_connection(("127.0.0.1", p_up), timeout=2.0)
+            proxy.attach_upstream(up_cli)
+            with socket.create_connection(("127.0.0.1", p_listen), timeout=2.0) as cli:
+                cli.sendall(b"save\r\n")
+                import time
+                time.sleep(0.05)
+                cli.sendall(b"ok\r")
+                time.sleep(0.05)
+                cli.sendall(b"\n")
+                th.join(timeout=2.0)
+            self.assertEqual(bytes(got), b"save\rok\r")
+        finally:
+            done.set()
+            proxy.stop()
+            release_tcp_port(p_listen)
+            release_tcp_port(p_up)
+
 
 class TestCliWorkflow(unittest.TestCase):
     def test_cli_init_add_up_status_down(self) -> None:
