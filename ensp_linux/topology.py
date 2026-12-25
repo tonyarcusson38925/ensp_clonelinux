@@ -230,6 +230,7 @@ class NodeConfig:
     raw_settings: str = ""
     raw_slots: list[dict] = field(default_factory=list)
     extra_dev_attrs: dict[str, str] = field(default_factory=dict)
+    raw_model: str = ""
 
     def model_def(self) -> DeviceModel:
         return resolve_model(self.model)
@@ -493,6 +494,7 @@ class Topology:
                     raw_settings=preserved_raw_settings,
                     raw_slots=raw_slots,
                     extra_dev_attrs=extra_dev_attrs,
+                    raw_model=raw_model,
                 )
             )
 
@@ -661,7 +663,7 @@ class Topology:
                 "id": n.id,
                 "name": n.name,
                 "poe": n.extra_dev_attrs.get("poe", "0"),
-                "model": n.model,
+                "model": n.raw_model or n.model,
                 "settings": settings_attr,
                 "system_mac": mac_ensp,
                 "com_port": n.extra_dev_attrs.get("com_port", str(2000 + idx)),

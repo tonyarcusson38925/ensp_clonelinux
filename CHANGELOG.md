@@ -2,6 +2,16 @@
 
 All notable changes to **eNSP Linux (`ensp-linux`)** are documented in this file.
 
+## [0.2.11] - 2026-12-25
+
+### Fixed
+- **`.topo` 导出丢失原始 `model` 名导致 `Client` 变 `PC`**：`NodeConfig` 新增 `raw_model` 字段，`import_topo()` 记录原始 XML `model` 属性，`export_topo()` 优先写回 `n.raw_model or n.model`，确保 `Client`、`Laptop`、`STA`、`MCS`、`AP6050`、`S5700-52C-SI` 等别名/细分型号往返 Windows eNSP 时不再被归一化变形。
+
+### Tests
+- `test_s3700_and_client_topo_roundtrip` 新增 `model="Client"` 导出往返断言；`test_core.py` + `test_gui.py` 共 **33/33** 通过。
+
+---
+
 ## [0.2.10] - 2026-12-25
 
 ### Added

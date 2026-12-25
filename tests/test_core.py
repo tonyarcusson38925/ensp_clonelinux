@@ -642,6 +642,8 @@ class TestNativeHostsAndFabric(unittest.TestCase):
             topo.add_node("S3700", name="LSW_NEW")
             topo.export_topo(out)
             out_txt = out.read_bytes().decode("gb18030")
+            self.assertIn('name="Client1"', out_txt)
+            self.assertIn('model="Client"', out_txt)
             self.assertIn("-ipaddr 192.168.10.102", out_txt)
             self.assertNotIn("-simpc_ip", out_txt)
             new_idx = out_txt.find('name="LSW_NEW"')
